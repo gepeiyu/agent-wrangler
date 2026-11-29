@@ -1,0 +1,287 @@
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { randomBytes } from 'node:crypto'
+import type { SessionStoreData, SlotRecord } from './types.js'
+import { ToolRunError } from './types.js'
+import { normalizePathForCompare } from './workdir.js'
+
+export const STATE_DIR_NAME = '.dsh-agent-wrangler'
+export const SESSIONS_FILE_NAME = 'sessions.json'
+
+function sessionsFilePath(workdir: string): string {
+  return path.join(workdir, STATE_DIR_NAME, SESSIONS_FILE_NAME)
+}
+
+function createAbortError(context: string): ToolRunError {
+  return new ToolRunError('aborted', `Aborted while waiting for ${context}`)
+}
+
+/**
+ * Abort-aware per-key FIFO mutex. Waiters that abort while queued are removed
+ * immediately without blocking on the active holder.
+ */
+class AbortableKeyedLock {
+  private readonly states = new Map<
+    string,
+    { active: boolean; queue: Array<{ grant: () => void; reject: (err: Error) => void }> }
+  >()
+
+  async run<T>(key: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    if (signal?.aborted) {
+      throw createAbortError(`lock "${key}"`)
+    }
+
+    let state = this.states.get(key)
+    if (!state) {
+      state = { active: false, queue: [] }
+      this.states.set(key, state)
+    }
+
+    if (state.active) {
+      await new Promise<void>((resolve, reject) => {
+        const entry = {
+          grant: () => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+          },
+          reject: (err: Error) => {
+            signal?.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        }
+        const onAbort = () => {
+          const idx = state!.queue.indexOf(entry)
+          if (idx >= 0) {
+            state!.queue.splice(idx, 1)
+          }
+          if (!state!.active && state!.queue.length === 0) {
+            this.states.delete(key)
+          }
+          reject(createAbortError(`lock "${key}"`))
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        state!.queue.push(entry)
+      })
+    } else {
+      state.active = true
+    }
+
+    try {
+      return await fn()
+    } finally {
+      const next = state.queue.shift()
+      if (next) {
+        next.grant()
+      } else {
+        state.active = false
+        this.states.delete(key)
+      }
+    }
+  }
+}
+
+/**
+ * Abort-aware per-workdir counting semaphore for bounding concurrent CLI calls.
+ */
+class AbortableKeyedSemaphore {
+  private readonly states = new Map<
+    string,
+    { active: number; queue: Array<{ grant: () => void; reject: (err: Error) => void }> }
+  >()
+
+  async run<T>(
+    key: string,
+    limit: number,
+    signal: AbortSignal | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw createAbortError(`workdir concurrency slot`)
+    }
+    const maxConcurrent = Math.max(1, limit)
+    let state = this.states.get(key)
+    if (!state) {
+      state = { active: 0, queue: [] }
+      this.states.set(key, state)
+    }
+
+    if (state.active >= maxConcurrent) {
+      await new Promise<void>((resolve, reject) => {
+        const entry = {
+          grant: () => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+          },
+          reject: (err: Error) => {
+            signal?.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        }
+        const onAbort = () => {
+          const idx = state!.queue.indexOf(entry)
+          if (idx >= 0) {
+            state!.queue.splice(idx, 1)
+          }
+          if (state!.active === 0 && state!.queue.length === 0) {
+            this.states.delete(key)
+          }
+          reject(createAbortError('workdir concurrency slot'))
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        state!.queue.push(entry)
+      })
+    } else {
+      state.active++
+    }
+
+    try {
+      return await fn()
+    } finally {
+      const next = state.queue.shift()
+      if (next) {
+        // Transfer active slot directly to next waiter.
+        next.grant()
+      } else {
+        state.active--
+        if (state.active <= 0 && state.queue.length === 0) {
+          this.states.delete(key)
+        }
+      }
+    }
+  }
+}
+
+const slotLocks = new AbortableKeyedLock()
+const stateFileLocks = new AbortableKeyedLock()
+const workdirSemaphores = new AbortableKeyedSemaphore()
+
+export function withSlotLock<T>(
+  workdir: string,
+  slot: string,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${normalizePathForCompare(workdir)}\0${slot}`
+  return slotLocks.run(key, signal, fn)
+}
+
+export function withWorkdirSemaphore<T>(
+  workdir: string,
+  maxConcurrent: number,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = normalizePathForCompare(workdir)
+  return workdirSemaphores.run(key, maxConcurrent, signal, fn)
+}
+
+function emptyStore(): SessionStoreData {
+  return { version: 1, slots: {} }
+}
+
+function parseStoreData(raw: unknown): SessionStoreData | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (obj.version !== 1) return null
+  if (typeof obj.slots !== 'object' || obj.slots === null || Array.isArray(obj.slots)) return null
+  return {
+    version: 1,
+    slots: { ...(obj.slots as Record<string, SlotRecord>) },
+  }
+}
+
+async function readStoreWithRecovery(workdir: string): Promise<{
+  data: SessionStoreData
+  corruptedRecovered: boolean
+}> {
+  const filePath = sessionsFilePath(workdir)
+  let rawText: string
+  try {
+    rawText = await readFile(filePath, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { data: emptyStore(), corruptedRecovered: false }
+    }
+    throw err
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(rawText)
+    const store = parseStoreData(parsed)
+    if (store) {
+      return { data: store, corruptedRecovered: false }
+    }
+  } catch {
+    // Fall through to backup recovery.
+  }
+
+  const bakPath = `${filePath}.bak`
+  try {
+    await copyFile(filePath, bakPath)
+  } catch {
+    // Best-effort backup.
+  }
+  return { data: emptyStore(), corruptedRecovered: true }
+}
+
+export async function readSlot(
+  workdir: string,
+  slot: string,
+): Promise<{ record: SlotRecord | undefined; corruptedRecovered: boolean }> {
+  const { data, corruptedRecovered } = await readStoreWithRecovery(workdir)
+  return { record: data.slots[slot], corruptedRecovered }
+}
+
+async function atomicRenameWithRetry(tmpPath: string, targetPath: string): Promise<void> {
+  const maxAttempts = process.platform === 'win32' ? 5 : 1
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(tmpPath, targetPath)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) {
+        await new Promise((r) => setTimeout(r, attempt * 25))
+        continue
+      }
+      throw err
+    }
+  }
+}
+
+export async function commitSlot(
+  workdir: string,
+  slot: string,
+  record: SlotRecord | null,
+): Promise<{ createdDir: boolean }> {
+  const fileKey = normalizePathForCompare(workdir)
+  return stateFileLocks.run(fileKey, undefined, async () => {
+    const dirPath = path.join(workdir, STATE_DIR_NAME)
+    let createdDir = false
+    try {
+      const created = await mkdir(dirPath, { recursive: true })
+      createdDir = created !== undefined
+    } catch {
+      await mkdir(dirPath, { recursive: true })
+    }
+
+    const { data } = await readStoreWithRecovery(workdir)
+    if (record === null) {
+      delete data.slots[slot]
+    } else {
+      data.slots[slot] = record
+    }
+
+    const targetPath = sessionsFilePath(workdir)
+    const tmpPath = path.join(dirPath, `.sessions.${randomBytes(6).toString('hex')}.tmp`)
+    try {
+      await writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+      await atomicRenameWithRetry(tmpPath, targetPath)
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined)
+      throw err
+    }
+
+    return { createdDir }
+  })
+}

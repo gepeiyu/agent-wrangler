@@ -1,0 +1,6 @@
+# DSH profile bundle patch for dsh-agent-wrangler.
+# Mounts the plugin on the Host plane (exposes wrangle_agent tool & /wrangler RPC)
+# and registers its browser client half (exports["./client"]) into Settings -> Agent Wrangler.
+- insert:
+    - id: dsh-agent-wrangler
+      name: 'dsh-agent-wrangler'

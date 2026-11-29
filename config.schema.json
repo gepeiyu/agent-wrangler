@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gepeiyu/dsh-agent-wrangler/config.schema.json",
+  "title": "DSH Agent Wrangler Configuration",
+  "description": "Configuration for local headless coding CLI agents, role-to-tool mappings, session slots, and directory security rules.",
+  "type": "object",
+  "required": ["tools", "roles", "defaults", "security"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference."
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 1,
+      "description": "External headless CLI coding agents available on this machine.",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "command", "createTemplate", "resumeTemplate", "result"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Globally unique tool name referenced by roles."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Concise capability, weakness, and speed/cost tier shown to the main agent (recommended <= 40 chars, warning > 200 chars)."
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Executable name on PATH or absolute path. Windows .cmd npm shims are resolved safely without shell."
+          },
+          "createTemplate": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Argument template for creating a new session."
+          },
+          "resumeTemplate": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Argument template for resuming an existing session. Must include {{sessionId}}."
+          },
+          "accessArgs": {
+            "type": "object",
+            "required": ["readonly", "write"],
+            "additionalProperties": false,
+            "description": "Arguments expanded into {{accessArgs}} for readonly vs write roles.",
+            "properties": {
+              "readonly": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "write": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          },
+          "promptVia": {
+            "type": "string",
+            "enum": ["argv", "stdin"],
+            "default": "argv",
+            "description": "How the prompt is passed to the CLI."
+          },
+          "result": {
+            "type": "object",
+            "required": ["from"],
+            "additionalProperties": false,
+            "description": "How the final answer is extracted from CLI output.",
+            "properties": {
+              "from": {
+                "type": "string",
+                "enum": ["stdout", "json", "file"]
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Dot-separated field path when result.from is 'json'."
+              }
+            }
+          },
+          "sessionIdPath": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Dot-separated JSON/JSONL field path for extracting the external session ID."
+          },
+          "sessionIdRegex": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Fallback regex (must include at least one capture group) to extract the external session ID."
+          },
+          "resumeFailurePattern": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional regex matched against stderr/output to identify invalid/expired session resume failures."
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Additional environment variables merged over the inherited process environment."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional per-tool timeout override in milliseconds."
+          }
+        }
+      }
+    },
+    "roles": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Semantic roles exposed to the main agent.",
+      "items": {
+        "type": "object",
+        "required": ["name", "tool", "sessionSlot", "access", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Globally unique role name passed to wrangle_agent."
+          },
+          "tool": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of a tool declared in tools[]."
+          },
+          "sessionSlot": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Session slot key in sessions.json. Roles sharing a slot must share the same tool and access."
+          },
+          "access": {
+            "type": "string",
+            "enum": ["readonly", "write"],
+            "description": "Permission mode for this role."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Decision guidance for the main agent (recommended 4 parts: applicable / not applicable / preconditions / output)."
+          }
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "required": ["resume", "timeoutMs", "maxOutputChars"],
+      "additionalProperties": false,
+      "properties": {
+        "resume": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether to attempt resuming an existing slot session by default."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1800000,
+          "description": "Default single-call timeout in milliseconds."
+        },
+        "maxOutputChars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 20000,
+          "description": "Maximum output characters returned to the main agent before truncation."
+        },
+        "maxConcurrentPerWorkdir": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4,
+          "description": "Maximum concurrent external agent invocations per workdir."
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "required": ["allowedRoots"],
+      "additionalProperties": false,
+      "properties": {
+        "allowedRoots": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Required allowlist of existing absolute root directories permitted as workdir."
+        }
+      }
+    }
+  }
+}
