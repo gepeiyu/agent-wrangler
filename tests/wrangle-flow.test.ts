@@ -477,7 +477,7 @@ describe('Wrangle end-to-end orchestration (§14-A #3-#12)', () => {
     expect(bRecovered.output).toContain('sessions.json.bak')
     await expect(access(`${sessPath}.bak`)).resolves.toBeUndefined()
 
-    // Deleting .dsh-agent-wrangler resets session cleanly
+    // Deleting .agent-wrangler resets session cleanly
     await rm(path.join(projectB, STATE_DIR_NAME), { recursive: true, force: true })
     const bFresh = await executeWrangle(cfg, {
       role: 'planning',

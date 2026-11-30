@@ -1,4 +1,4 @@
-# Agent Wrangler (`dsh-agent-wrangler`)
+# Agent Wrangler (`agent-wrangler`)
 
 面向 **Antigravity**（App / IDE / `agy` CLI）的纯 Node.js **MCP Server + 原生 Plugin + CLI 工具**，由 Antigravity 作为第一方合规主控大脑负责**规划（Planning）、审查（Review）与调度决策**，按需通过标准 stdio MCP 委派本机的 **Codex CLI**、**Claude Code CLI（第三方 API Key）**、**Cursor CLI (`agent`)** 执行编码、针对性整改与跨模型交叉复核。
 
@@ -15,8 +15,8 @@
 ### 方式一：源码构建 + 一键注册到 `agy`（推荐）
 
 ```powershell
-git clone https://github.com/gepeiyu/dsh-agent-wrangler.git
-cd dsh-agent-wrangler
+git clone https://github.com/gepeiyu/agent-wrangler.git
+cd agent-wrangler
 npm install
 npm run build
 

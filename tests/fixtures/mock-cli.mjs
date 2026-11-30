@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Controllable Mock CLI for deterministic testing of dsh-agent-wrangler.
+ * Controllable Mock CLI for deterministic testing of agent-wrangler.
  *
  * Flags supported:
  *   --mode json | jsonl | file | stdout

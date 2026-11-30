@@ -1,16 +1,16 @@
 {
-  "name": "dsh-agent-wrangler",
+  "name": "agent-wrangler",
   "version": "0.2.0",
   "description": "Antigravity MCP Server, native Plugin, and CLI for orchestrating local headless coding CLI agents (Codex, Claude Code, Cursor) by role with session continuity and directory access control.",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/gepeiyu/dsh-agent-wrangler.git"
+    "url": "https://github.com/gepeiyu/agent-wrangler.git"
   },
-  "homepage": "https://github.com/gepeiyu/dsh-agent-wrangler#readme",
+  "homepage": "https://github.com/gepeiyu/agent-wrangler#readme",
   "bugs": {
-    "url": "https://github.com/gepeiyu/dsh-agent-wrangler/issues"
+    "url": "https://github.com/gepeiyu/agent-wrangler/issues"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

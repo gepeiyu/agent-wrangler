@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/gepeiyu/dsh-agent-wrangler/config.schema.json",
+  "$id": "https://github.com/gepeiyu/agent-wrangler/config.schema.json",
   "title": "Agent Wrangler Configuration",
   "description": "Configuration for local headless coding CLI agents, role-to-tool mappings, session slots, and directory security rules.",
   "type": "object",
