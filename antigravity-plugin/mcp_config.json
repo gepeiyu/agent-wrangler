@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agent-wrangler": {
+      "command": "agent-wrangler-mcp",
+      "args": []
+    }
+  }
+}

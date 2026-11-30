@@ -7,9 +7,17 @@ import { promisify } from 'node:util'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { validateConfig } from '../src/config.js'
 import { formatHeader } from '../src/description.js'
-import { STATE_DIR_NAME, commitSlot, readSlot } from '../src/session-store.js'
+import {
+  LEGACY_STATE_DIR,
+  PRIMARY_STATE_DIR,
+  STATE_DIR_NAME,
+  clearSlot,
+  commitSlot,
+  listSlots,
+  readSlot,
+} from '../src/session-store.js'
 import type { PluginConfig, RawPluginConfig } from '../src/types.js'
-import { executeWrangle } from '../src/wrangle-tool.js'
+import { executeWrangle } from '../src/wrangler.js'
 
 const execFileAsync = promisify(execFile)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -142,7 +150,7 @@ describe('Wrangle end-to-end orchestration (§14-A #3-#12)', () => {
     expect(r1.reusedSession).toBe(false)
     expect(r1.resumeFallback).toBe(false)
     expect(r1.sessionId).toMatch(/^sess-/)
-    expect(r1.output).toContain('Consider adding ".dsh-agent-wrangler/" to .gitignore')
+    expect(r1.output).toContain('Consider adding ".agent-wrangler/" to .gitignore')
 
     // Second planning call reuses planning slot
     const r2 = await executeWrangle(cfg, {
@@ -536,5 +544,66 @@ describe('Wrangle end-to-end orchestration (§14-A #3-#12)', () => {
     })
     expect(roRes.output).toContain('[warning] Readonly role "planning"')
     expect(roRes.output).toContain('ro-sneaky.txt')
+  })
+
+  it('uses .agent-wrangler for new projects while seamlessly continuing legacy .dsh-agent-wrangler sessions', async () => {
+    const cfg = await buildMockConfig([rootDir])
+
+    // 1. Legacy project already has .dsh-agent-wrangler/sessions.json
+    const legacyProj = path.join(rootDir, 'legacy-proj')
+    await mkdir(path.join(legacyProj, LEGACY_STATE_DIR), { recursive: true })
+    await writeFile(
+      path.join(legacyProj, LEGACY_STATE_DIR, 'sessions.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          slots: {
+            execution: {
+              tool: 'executor-cli',
+              access: 'write',
+              sessionId: 'invalid-legacy-id',
+              createdAt: new Date().toISOString(),
+              lastUsedAt: new Date().toISOString(),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const legacyRes = await executeWrangle(cfg, {
+      role: 'execution',
+      workdir: legacyProj,
+      prompt: 'Continue legacy project',
+    })
+    expect(legacyRes.resumeFallback).toBe(true)
+    expect(legacyRes.sessionId).toMatch(/^sess-/)
+
+    // Updated session must remain inside .dsh-agent-wrangler/ without creating .agent-wrangler/
+    const legacyList = await listSlots(legacyProj)
+    expect(legacyList.stateDirName).toBe(LEGACY_STATE_DIR)
+    expect(legacyList.slots.execution?.sessionId).toBe(legacyRes.sessionId)
+    await expect(access(path.join(legacyProj, PRIMARY_STATE_DIR))).rejects.toThrow()
+
+    // Clearing slot works cleanly on legacy dir
+    const cleared = await clearSlot(legacyProj, 'execution')
+    expect(cleared).toEqual({ cleared: true, stateDirName: LEGACY_STATE_DIR })
+    const afterClear = await listSlots(legacyProj)
+    expect(afterClear.slots.execution).toBeUndefined()
+
+    // 2. Brand new project defaults to .agent-wrangler/
+    const freshProj = path.join(rootDir, 'fresh-proj')
+    await mkdir(freshProj, { recursive: true })
+    const freshRes = await executeWrangle(cfg, {
+      role: 'execution',
+      workdir: freshProj,
+      prompt: 'Start new project',
+    })
+    expect(freshRes.output).toContain(`Created ${PRIMARY_STATE_DIR}/ in workdir`)
+    const freshList = await listSlots(freshProj)
+    expect(freshList.stateDirName).toBe(PRIMARY_STATE_DIR)
+    expect(freshList.slots.execution?.sessionId).toBe(freshRes.sessionId)
   })
 })

@@ -18,12 +18,12 @@ export function buildWrangleDescription(config: Pick<PluginConfig, 'tools' | 'ro
     .join(NL)
 
   return [
-    '将任务委派给外部编码 Agent（如 Antigravity、Codex、Claude Code、Cursor）。',
+    '将编码执行、针对性整改或跨模型交叉审查任务按需委派给本机外部编码 Agent（如 Codex、Claude Code、Cursor）。',
     '',
     '【使用前必须判断】',
-    '1. 先评估任务复杂度：简单任务（改配置、修明显 bug、回答概念问题）请自行处理，不要调用本工具。',
-    '2. 只有涉及跨文件改动、方案设计、需要外部 Agent 专长或用户明确要求时才调用。',
-    '3. 阶段组合按需选择：不要为所有任务都走“规划→执行→审查”。',
+    '1. 简单改动（改配置、修明显 bug、回答概念问题）、方案规划（Planning）与常规代码审查（Review）由主代理（Antigravity）自行完成，不要调用本工具。',
+    '2. 仅在涉及跨文件编码执行、按审查意见整改、复杂重构或跨模型交叉复核，或用户明确要求时才调用。',
+    '3. 阶段组合按需选择：可写角色改完代码后由主代理自行检查 git diff 并运行测试；若发现问题优先调 rework 复用原执行会话。',
     '4. 只读角色不会修改文件；需要改代码请选择可写角色。',
     '',
     '【可用角色】',
@@ -31,7 +31,7 @@ export function buildWrangleDescription(config: Pick<PluginConfig, 'tools' | 'ro
     '',
     '【会话行为】',
     '槽位已有会话且工具、权限匹配时默认恢复；恢复失败会自动新建并在返回中标注。传 resetSession=true 可强制新建。',
-    '外部 Agent 看不到当前对话历史，prompt 必须自包含。workdir 必须位于配置允许的根目录内。',
+    '外部 Agent 看不到当前对话历史，prompt 必须自包含，且严禁在 prompt 中拼接密钥或敏感凭证。workdir 必须位于配置允许的根目录内。',
   ].join(NL)
 }
 

@@ -16,6 +16,15 @@ import {
 
 const execFileAsync = promisify(execFile)
 
+function isIgnoredStatePath(file: string): boolean {
+  return (
+    file === '.agent-wrangler' ||
+    file.startsWith('.agent-wrangler/') ||
+    file === '.dsh-agent-wrangler' ||
+    file.startsWith('.dsh-agent-wrangler/')
+  )
+}
+
 async function captureGitStatusMap(cwd: string): Promise<Map<string, string> | null> {
   try {
     const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1'], {
@@ -43,13 +52,13 @@ export function diffGitStatus(
   if (!before || !after) return []
   const changed: string[] = []
   for (const [file, status] of after.entries()) {
-    if (file.startsWith('.dsh-agent-wrangler/')) continue
+    if (isIgnoredStatePath(file)) continue
     if (before.get(file) !== status) {
       changed.push(`${status} ${file}`)
     }
   }
   for (const file of before.keys()) {
-    if (file.startsWith('.dsh-agent-wrangler/')) continue
+    if (isIgnoredStatePath(file)) continue
     if (!after.has(file)) {
       changed.push(`(cleared) ${file}`)
     }
@@ -67,7 +76,7 @@ export async function runTool(
   let outputFile: string | undefined
 
   if (cfg.result.from === 'file') {
-    tempDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-wrangler-out-'))
+    tempDir = await mkdtemp(path.join(os.tmpdir(), 'agent-wrangler-out-'))
     outputFile = path.join(tempDir, 'last-message.txt')
   }
 

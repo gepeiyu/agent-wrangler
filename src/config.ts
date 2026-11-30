@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -27,7 +27,7 @@ export class ConfigValidationError extends Error {
   ) {
     const formatted =
       message ??
-      `Invalid dsh-agent-wrangler config:\n${issues.map((i) => `- ${i.path}: ${i.message}`).join('\n')}`
+      `Invalid agent-wrangler config:\n${issues.map((i) => `- ${i.path}: ${i.message}`).join('\n')}`
     super(formatted)
     this.name = 'ConfigValidationError'
   }
@@ -40,36 +40,73 @@ export class ConfigNotFoundError extends Error {
   }
 }
 
-async function resolveDshHome(): Promise<string> {
+async function fileExists(filePath: string): Promise<boolean> {
   try {
-    const modName = '@deepseek-ai/dsh-home-paths'
-    const mod = (await import(modName)) as {
-      resolveDshHome?: () => string
-      dshHomePath?: (...segments: string[]) => string
-    }
-    if (typeof mod.resolveDshHome === 'function') {
-      return mod.resolveDshHome()
-    }
+    await access(filePath)
+    return true
   } catch {
-    // Fall back to standard $DSH_HOME / ~/.dsh resolution when outside DSH runtime.
+    return false
   }
-  const envHome = process.env.DSH_HOME?.trim()
-  if (envHome && envHome.length > 0) {
-    return path.resolve(envHome)
-  }
-  return path.join(os.homedir(), '.dsh')
 }
 
-export async function resolveConfigPath(explicitPath?: string): Promise<string> {
+export function getPrimaryConfigPath(): string {
+  return path.join(os.homedir(), '.agent-wrangler', 'config.json')
+}
+
+export function getLegacyConfigPath(): string {
+  const envHome = process.env.DSH_HOME?.trim()
+  const dshHome = envHome && envHome.length > 0 ? path.resolve(envHome) : path.join(os.homedir(), '.dsh')
+  return path.join(dshHome, 'plugins', 'dsh-agent-wrangler', 'config.json')
+}
+
+export interface ResolveConfigPathOptions {
+  /** When true, always resolve default path to ~/.agent-wrangler/config.json instead of falling back to legacy DSH path. */
+  forWrite?: boolean
+}
+
+export async function resolveConfigPath(
+  explicitPath?: string,
+  options: ResolveConfigPathOptions = {},
+): Promise<string> {
   if (explicitPath && explicitPath.trim().length > 0) {
     return path.resolve(explicitPath)
   }
-  const envOverride = process.env.DSH_AGENT_WRANGLER_CONFIG?.trim()
-  if (envOverride && envOverride.length > 0) {
-    return path.resolve(envOverride)
+  const primaryEnv = process.env.AGENT_WRANGLER_CONFIG?.trim()
+  if (primaryEnv && primaryEnv.length > 0) {
+    return path.resolve(primaryEnv)
   }
-  const dshHome = await resolveDshHome()
-  return path.join(dshHome, 'plugins', 'dsh-agent-wrangler', 'config.json')
+  const legacyEnv = process.env.DSH_AGENT_WRANGLER_CONFIG?.trim()
+  if (legacyEnv && legacyEnv.length > 0) {
+    return path.resolve(legacyEnv)
+  }
+
+  const primaryPath = getPrimaryConfigPath()
+  if (options.forWrite) {
+    return primaryPath
+  }
+
+  if (await fileExists(primaryPath)) {
+    return primaryPath
+  }
+
+  const legacyPath = getLegacyConfigPath()
+  if (await fileExists(legacyPath)) {
+    return legacyPath
+  }
+
+  return primaryPath
+}
+
+export async function getConfigMtimeMs(configPath: string): Promise<number | null> {
+  try {
+    const info = await stat(configPath)
+    return info.mtimeMs
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null
+    }
+    throw err
+  }
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -670,7 +707,7 @@ export async function loadConfig(explicitPath?: string): Promise<{
   config: PluginConfig
   warnings: string[]
 }> {
-  const configPath = await resolveConfigPath(explicitPath)
+  const configPath = await resolveConfigPath(explicitPath, { forWrite: false })
   let text: string
   try {
     text = await readFile(configPath, 'utf8')
@@ -711,7 +748,7 @@ export async function saveConfig(
   warnings: string[]
 }> {
   const { config, warnings } = await validateConfig(raw)
-  const configPath = await resolveConfigPath(explicitPath)
+  const configPath = await resolveConfigPath(explicitPath, { forWrite: true })
   const dir = path.dirname(configPath)
   await mkdir(dir, { recursive: true })
 

@@ -4,8 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type { DshLogger } from './dsh-compat.d.js'
 import type {
+  Logger,
   PluginConfig,
   ProbeResult,
   ResolvedDefaultsConfig,
@@ -94,20 +94,21 @@ export async function probeToolBinary(
 
 export async function probeAllBinaries(
   config: PluginConfig,
-  logger: DshLogger,
+  logger: Logger,
+  signal?: AbortSignal,
 ): Promise<Record<string, ProbeResult>> {
   const results: Record<string, ProbeResult> = {}
   await Promise.all(
     config.tools.map(async (tool) => {
-      const res = await probeToolBinary(tool)
+      const res = await probeToolBinary(tool, signal)
       results[tool.name] = res
       if (res.ok) {
         logger.info(
-          `[dsh-agent-wrangler] tool "${tool.name}" ready (${res.version} @ ${res.resolvedPath})`,
+          `[agent-wrangler] tool "${tool.name}" ready (${res.version} @ ${res.resolvedPath})`,
         )
       } else {
         logger.warn(
-          `[dsh-agent-wrangler] tool "${tool.name}" probe warning: ${res.error ?? 'unavailable'}`,
+          `[agent-wrangler] tool "${tool.name}" probe warning: ${res.error ?? 'unavailable'}`,
         )
       }
     }),
@@ -143,9 +144,9 @@ export async function testToolRoundtrip(
   const steps: RoundtripStep[] = []
   const accessUsed = 'readonly' as const
   const token = `WRANGLER-${randomBytes(3).toString('hex').toUpperCase()}`
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-wrangler-test-'))
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'agent-wrangler-test-'))
 
-  // Cap roundtrip test timeout to avoid hanging UI indefinitely (at most 180s per step)
+  // Cap roundtrip test timeout to avoid hanging indefinitely (at most 180s per step)
   const testDefaults: ResolvedDefaultsConfig = {
     ...defaults,
     timeoutMs: Math.min(tool.timeoutMs ?? defaults.timeoutMs, 180_000),

@@ -2,6 +2,12 @@ export type Access = 'readonly' | 'write'
 
 export type PromptVia = 'argv' | 'stdin'
 
+export interface Logger {
+  info(message: string): void
+  warn(message: string): void
+  error(message: string): void
+}
+
 export interface AccessArgs {
   readonly: string[]
   write: string[]
@@ -169,27 +175,4 @@ export interface DescriptionLintHint {
   path: string
   level: 'warning' | 'info'
   message: string
-}
-
-export type HostConfigStatus = 'ready' | 'unconfigured' | 'invalid'
-
-export interface WranglerRpcStateResponse {
-  status: HostConfigStatus
-  configPath: string
-  config: RawPluginConfig | null
-  issues: ValidationIssue[]
-  warnings: string[]
-  descriptionPreview: string
-  descriptionHints: DescriptionLintHint[]
-  presets: Record<string, ToolConfig>
-  defaultRoles: RoleConfig[]
-  platform: string
-}
-
-export interface WranglerPreviewResponse {
-  valid: boolean
-  issues: ValidationIssue[]
-  warnings: string[]
-  descriptionPreview: string
-  descriptionHints: DescriptionLintHint[]
 }

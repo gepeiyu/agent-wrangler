@@ -1,0 +1,9 @@
+{
+  "name": "agent-wrangler",
+  "version": "0.2.0",
+  "description": "Orchestrate local headless coding CLI agents (Codex, Claude Code, Cursor) from Antigravity via MCP with session continuity and directory access control.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gepeiyu/dsh-agent-wrangler"
+  }
+}

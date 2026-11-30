@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { access } from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   ConfigNotFoundError,
   ConfigValidationError,
@@ -7,38 +9,56 @@ import {
   resolveConfigPath,
   saveConfig,
 } from './config.js'
-import { buildWrangleDescription, lintDescriptions } from './description.js'
+import { buildWrangleDescription, formatHeader, lintDescriptions } from './description.js'
 import { TOOL_PRESETS, createStarterConfig } from './presets.js'
 import { probeToolBinary, testToolRoundtrip } from './probe.js'
+import { spawnCli } from './process.js'
+import { executeWrangle } from './wrangler.js'
 
 function printHelp(): void {
-  console.log(`dsh-agent-wrangler CLI
+  console.log(`agent-wrangler CLI
 
 Usage:
-  dsh-agent-wrangler init [--root <dir>]... [--presets agy,codex,claude] [--config <path>]
-  dsh-agent-wrangler check [--config <path>]
-  dsh-agent-wrangler test <toolName> [--config <path>]
-  dsh-agent-wrangler preview [--config <path>]
+  agent-wrangler init [--root <dir>]... [--presets codex,claude] [--config <path>]
+  agent-wrangler check [--config <path>]
+  agent-wrangler test <toolName> [--config <path>]
+  agent-wrangler preview [--config <path>]
+  agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--config <path>]
+  agent-wrangler setup-agy [--root <dir>]... [--presets codex,claude] [--config <path>]
 
 Commands:
-  init      Create a validated starter config.json using built-in presets
-  check     Validate config.json and probe configured CLI binaries (--version)
-  test      Run isolated create + resume memory roundtrip test for one tool
-  preview   Print the exact wrangle_agent description visible to the main LLM
+  init       Create a validated starter config.json using built-in presets (default: codex,claude)
+  check      Validate config.json and probe configured CLI binaries (--version)
+  test       Run isolated create + resume memory roundtrip test for one tool
+  preview    Print the exact wrangle_agent description visible to Antigravity
+  run        Execute a single wrangle_agent call directly from the CLI
+  setup-agy  Initialize config if missing and register agent-wrangler MCP server with agy CLI
 `)
 }
 
-function parseFlags(argv: string[]): {
+interface ParsedCliFlags {
   command?: string
   positional: string[]
   configPath?: string
   roots: string[]
   presets: string[]
-} {
+  role?: string
+  workdir?: string
+  prompt?: string
+  noResume: boolean
+  reset: boolean
+}
+
+function parseFlags(argv: string[]): ParsedCliFlags {
   const positional: string[] = []
   const roots: string[] = []
   const presets: string[] = []
   let configPath: string | undefined
+  let role: string | undefined
+  let workdir: string | undefined
+  let prompt: string | undefined
+  let noResume = false
+  let reset = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
@@ -54,15 +74,32 @@ function parseFlags(argv: string[]): {
       for (const item of items) {
         presets.push(item === 'agy' ? 'antigravity' : item)
       }
+    } else if (arg === '--role' && argv[i + 1]) {
+      role = argv[++i]
+    } else if (arg === '--workdir' && argv[i + 1]) {
+      workdir = path.resolve(argv[++i]!)
+    } else if (arg === '--prompt' && argv[i + 1]) {
+      prompt = argv[++i]
+    } else if (arg === '--no-resume') {
+      noResume = true
+    } else if (arg === '--reset') {
+      reset = true
     } else if (arg === '-h' || arg === '--help') {
-      return { command: 'help', positional: [], roots: [], presets: [] }
+      return {
+        command: 'help',
+        positional: [],
+        roots: [],
+        presets: [],
+        noResume: false,
+        reset: false,
+      }
     } else {
       positional.push(arg)
     }
   }
 
   const [command, ...rest] = positional
-  return { command, positional: rest, configPath, roots, presets }
+  return { command, positional: rest, configPath, roots, presets, role, workdir, prompt, noResume, reset }
 }
 
 async function cmdInit(opts: {
@@ -71,7 +108,7 @@ async function cmdInit(opts: {
   presets: string[]
 }): Promise<number> {
   const roots = opts.roots.length > 0 ? opts.roots : [process.cwd()]
-  const presetNames = opts.presets.length > 0 ? opts.presets : ['antigravity', 'codex', 'claude']
+  const presetNames = opts.presets.length > 0 ? opts.presets : ['codex', 'claude']
   const unknown = presetNames.filter((p) => !TOOL_PRESETS[p])
   if (unknown.length > 0) {
     console.error(
@@ -113,7 +150,7 @@ async function cmdCheck(configPath?: string): Promise<number> {
     return allProbesOk ? 0 : 1
   } catch (err) {
     if (err instanceof ConfigNotFoundError) {
-      console.error(`Config not found at ${err.configPath}. Run "dsh-agent-wrangler init" first.`)
+      console.error(`Config not found at ${err.configPath}. Run "agent-wrangler init" first.`)
       return 1
     }
     if (err instanceof ConfigValidationError) {
@@ -127,7 +164,7 @@ async function cmdCheck(configPath?: string): Promise<number> {
 
 async function cmdTest(toolName: string | undefined, configPath?: string): Promise<number> {
   if (!toolName) {
-    console.error('Usage: dsh-agent-wrangler test <toolName> [--config <path>]')
+    console.error('Usage: agent-wrangler test <toolName> [--config <path>]')
     return 1
   }
   const loaded = await loadConfig(configPath)
@@ -162,6 +199,95 @@ async function cmdPreview(configPath?: string): Promise<number> {
   return 0
 }
 
+async function cmdRun(opts: ParsedCliFlags): Promise<number> {
+  if (!opts.role || !opts.workdir || !opts.prompt) {
+    console.error(
+      'Usage: agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--config <path>]',
+    )
+    return 1
+  }
+  const loaded = await loadConfig(opts.configPath)
+  const res = await executeWrangle(loaded.config, {
+    role: opts.role,
+    workdir: opts.workdir,
+    prompt: opts.prompt,
+    resume: opts.noResume ? false : undefined,
+    resetSession: opts.reset ? true : undefined,
+  })
+  console.log(`${formatHeader(res)}\n\n${res.output}`)
+  return 0
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function cmdSetupAgy(opts: ParsedCliFlags): Promise<number> {
+  let configPath = await resolveConfigPath(opts.configPath, { forWrite: false })
+  if (!(await fileExists(configPath))) {
+    const initCode = await cmdInit({
+      configPath: opts.configPath,
+      roots: opts.roots,
+      presets: opts.presets,
+    })
+    if (initCode !== 0) return initCode
+    configPath = await resolveConfigPath(opts.configPath, { forWrite: false })
+  } else {
+    // Validate existing config before registering MCP server
+    const loaded = await loadConfig(configPath)
+    configPath = loaded.configPath
+    console.log(`Using existing config: ${configPath}`)
+  }
+
+  const absDistMcpJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'mcp.js')
+  if (!(await fileExists(absDistMcpJs))) {
+    console.error(`Built MCP entrypoint not found at ${absDistMcpJs}. Run "npm run build" first.`)
+    return 1
+  }
+
+  const agyArgs = [
+    'mcp',
+    'add',
+    '--env',
+    `AGENT_WRANGLER_CONFIG=${configPath}`,
+    'agent-wrangler',
+    process.execPath,
+    absDistMcpJs,
+  ]
+
+  console.log(`Registering MCP server via: agy ${agyArgs.join(' ')}`)
+  const outcome = await spawnCli({
+    toolName: 'agy',
+    command: 'agy',
+    args: agyArgs,
+    cwd: process.cwd(),
+    timeoutMs: 15_000,
+  })
+
+  if (outcome.stdout.trim()) {
+    console.log(outcome.stdout.trim())
+  }
+  if (outcome.stderr.trim()) {
+    console.error(outcome.stderr.trim())
+  }
+  if (outcome.code !== 0) {
+    console.error(`Failed to register MCP server with agy (exit code ${outcome.code ?? 'null'}).`)
+    return 1
+  }
+
+  const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'antigravity-plugin')
+  console.log('\nNext steps:')
+  console.log('  1. Verify MCP registration:  agy mcp list')
+  console.log(`  2. Optional plugin install:  agy plugin install "${pluginDir}"`)
+  console.log('  3. Restart or open a new Antigravity conversation to use wrangle_agent.')
+  return 0
+}
+
 async function main(): Promise<void> {
   const parsed = parseFlags(process.argv.slice(2))
   switch (parsed.command) {
@@ -180,6 +306,12 @@ async function main(): Promise<void> {
       return
     case 'preview':
       process.exitCode = await cmdPreview(parsed.configPath)
+      return
+    case 'run':
+      process.exitCode = await cmdRun(parsed)
+      return
+    case 'setup-agy':
+      process.exitCode = await cmdSetupAgy(parsed)
       return
     default:
       console.error(`Unknown command: ${parsed.command}`)
