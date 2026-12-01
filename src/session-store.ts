@@ -1,66 +1,29 @@
-import { access, copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { SessionStoreData, SlotRecord } from './types.js'
 import { ToolRunError } from './types.js'
 import { normalizePathForCompare } from './workdir.js'
 
-export const PRIMARY_STATE_DIR = '.agent-wrangler'
-export const LEGACY_STATE_DIR = '.dsh-agent-wrangler'
-export const STATE_DIR_NAME = PRIMARY_STATE_DIR
+export const STATE_DIR_NAME = '.agent-wrangler'
 export const SESSIONS_FILE_NAME = 'sessions.json'
 
 export interface ResolvedStateDir {
   dirName: string
   dirPath: string
   filePath: string
-  isLegacy: boolean
-}
-
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath)
-    return true
-  } catch {
-    return false
-  }
 }
 
 /**
- * Resolve project-local session state directory:
- * 1. Prefer `<workdir>/.agent-wrangler/sessions.json` if it exists.
- * 2. Otherwise reuse `<workdir>/.dsh-agent-wrangler/sessions.json` if it already exists
- *    (preserves sessions for existing projects migrated from DSH).
- * 3. For new projects, default to `<workdir>/.agent-wrangler/`.
+ * Resolve the project-local session state directory `<workdir>/.agent-wrangler/sessions.json`.
  */
 export async function resolveStateDir(workdir: string): Promise<ResolvedStateDir> {
-  const primaryDir = path.join(workdir, PRIMARY_STATE_DIR)
-  const primaryFile = path.join(primaryDir, SESSIONS_FILE_NAME)
-  if (await fileExists(primaryFile)) {
-    return {
-      dirName: PRIMARY_STATE_DIR,
-      dirPath: primaryDir,
-      filePath: primaryFile,
-      isLegacy: false,
-    }
-  }
-
-  const legacyDir = path.join(workdir, LEGACY_STATE_DIR)
-  const legacyFile = path.join(legacyDir, SESSIONS_FILE_NAME)
-  if (await fileExists(legacyFile)) {
-    return {
-      dirName: LEGACY_STATE_DIR,
-      dirPath: legacyDir,
-      filePath: legacyFile,
-      isLegacy: true,
-    }
-  }
-
+  const dirPath = path.join(workdir, STATE_DIR_NAME)
+  const filePath = path.join(dirPath, SESSIONS_FILE_NAME)
   return {
-    dirName: PRIMARY_STATE_DIR,
-    dirPath: primaryDir,
-    filePath: primaryFile,
-    isLegacy: false,
+    dirName: STATE_DIR_NAME,
+    dirPath,
+    filePath,
   }
 }
 

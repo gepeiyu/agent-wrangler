@@ -17,12 +17,7 @@ import {
 const execFileAsync = promisify(execFile)
 
 function isIgnoredStatePath(file: string): boolean {
-  return (
-    file === '.agent-wrangler' ||
-    file.startsWith('.agent-wrangler/') ||
-    file === '.dsh-agent-wrangler' ||
-    file.startsWith('.dsh-agent-wrangler/')
-  )
+  return file === '.agent-wrangler' || file.startsWith('.agent-wrangler/')
 }
 
 async function captureGitStatusMap(cwd: string): Promise<Map<string, string> | null> {

@@ -1,7 +1,7 @@
 {
   "name": "agent-wrangler",
-  "version": "0.3.0",
-  "description": "Universal MCP Server, Agent Skill, and CLI for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, or custom CLIs) from any MCP-compatible agent or harness.",
+  "version": "0.4.0",
+  "description": "Universal MCP Server, Open Agent Skill, and CLI for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, or custom CLIs) from any MCP-compatible agent or harness.",
   "license": "MIT",
   "keywords": [
     "mcp",
@@ -31,8 +31,7 @@
   "types": "./dist/index.d.ts",
   "bin": {
     "agent-wrangler": "./dist/cli.js",
-    "agent-wrangler-mcp": "./dist/mcp.js",
-    "dsh-agent-wrangler": "./dist/cli.js"
+    "agent-wrangler-mcp": "./dist/mcp.js"
   },
   "exports": {
     ".": {
@@ -49,15 +48,15 @@
   "files": [
     "dist",
     "skills",
-    "antigravity-plugin",
+    "assets",
     "config.schema.json",
-    "README.md"
+    "README.md",
+    "README.zh-CN.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "validate:plugin": "agy plugin validate ./antigravity-plugin --strict",
     "prepare": "npm run build"
   },
   "engines": {

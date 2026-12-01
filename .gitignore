@@ -2,7 +2,6 @@ node_modules/
 dist/
 coverage/
 .agent-wrangler/
-.dsh-agent-wrangler/
 docs/
 *.log
 .DS_Store

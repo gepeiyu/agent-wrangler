@@ -6,12 +6,12 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   Logger,
-  PluginConfig,
   ProbeResult,
   ResolvedDefaultsConfig,
   RoundtripStep,
   RoundtripTestResult,
   ToolConfig,
+  WranglerConfig,
 } from './types.js'
 import { resolveExecutable, spawnCli } from './process.js'
 import { runTool } from './run-tool.js'
@@ -93,7 +93,7 @@ export async function probeToolBinary(
 }
 
 export async function probeAllBinaries(
-  config: PluginConfig,
+  config: WranglerConfig,
   logger: Logger,
   signal?: AbortSignal,
 ): Promise<Record<string, ProbeResult>> {

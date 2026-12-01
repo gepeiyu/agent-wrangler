@@ -1,4 +1,4 @@
-import type { PluginConfig, WrangleOutput } from './types.js'
+import type { WranglerConfig, WrangleOutput } from './types.js'
 import { runTool } from './run-tool.js'
 import {
   commitSlot,
@@ -19,7 +19,7 @@ export interface WrangleArgs {
 }
 
 export async function executeWrangle(
-  config: PluginConfig,
+  config: WranglerConfig,
   args: WrangleArgs,
   signal?: AbortSignal,
 ): Promise<WrangleOutput> {

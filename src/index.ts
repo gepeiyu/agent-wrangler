@@ -4,13 +4,11 @@ export {
   ConfigNotFoundError,
   ConfigValidationError,
   getConfigMtimeMs,
-  getLegacyConfigPath,
   getPrimaryConfigPath,
   loadConfig,
   resolveConfigPath,
   saveConfig,
   validateConfig,
-  type ResolveConfigPathOptions,
   type ValidateConfigOptions,
 } from './config.js'
 
@@ -24,14 +22,25 @@ export { buildWrangleDescription, formatHeader, lintDescriptions } from './descr
 
 export {
   ALL_PRESET_NAMES,
+  CONFIG_SCHEMA_URL,
+  DEFAULT_ROLES,
+  TOOL_PRESETS,
+  WRITE_POLICY_ARGS,
+  applyWritePolicy,
   clonePreset,
   createStarterConfig,
-  DEFAULT_ROLES,
+  detectInstalledPresets,
   expandPresetNames,
   getDefaultPresetsForHost,
+  getWritePolicyArgs,
+  hostToPresetName,
+  isPresetName,
   normalizePresetName,
-  TOOL_PRESETS,
+  parseWritePolicySpec,
   type HostTarget,
+  type PresetName,
+  type WritePolicy,
+  type WritePolicyMap,
 } from './presets.js'
 
 export {
@@ -73,9 +82,7 @@ export {
 export {
   clearSlot,
   commitSlot,
-  LEGACY_STATE_DIR,
   listSlots,
-  PRIMARY_STATE_DIR,
   readSlot,
   resolveStateDir,
   SESSIONS_FILE_NAME,
@@ -111,6 +118,7 @@ export {
 
 export {
   createWranglerMcpServer,
+  SERVER_VERSION,
   startWranglerMcpServer,
   type CreateMcpServerOptions,
 } from './mcp.js'

@@ -7,7 +7,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { validateConfig } from '../src/config.js'
 import { buildWrangleDescription } from '../src/description.js'
-import type { RawPluginConfig } from '../src/types.js'
+import type { RawWranglerConfig } from '../src/types.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..')
@@ -18,7 +18,7 @@ let tmpRoot: string
 let workProject: string
 let outsideDir: string
 
-function makeMockConfig(allowedRoots: string[], extra?: { sleepMs?: number }): RawPluginConfig {
+function makeMockConfig(allowedRoots: string[], extra?: { sleepMs?: number }): RawWranglerConfig {
   const sleepArgs = extra?.sleepMs ? ['--sleep-ms', String(extra.sleepMs)] : []
   return {
     tools: [

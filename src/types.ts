@@ -53,7 +53,7 @@ export interface SecurityConfig {
   allowedRoots: string[]
 }
 
-export interface RawPluginConfig {
+export interface RawWranglerConfig {
   $schema?: string
   tools: ToolConfig[]
   roles: RoleConfig[]
@@ -68,7 +68,7 @@ export interface ResolvedDefaultsConfig {
   maxConcurrentPerWorkdir: number
 }
 
-export interface PluginConfig {
+export interface WranglerConfig {
   tools: ToolConfig[]
   roles: RoleConfig[]
   defaults: ResolvedDefaultsConfig
@@ -86,7 +86,7 @@ export interface ValidationIssue {
 }
 
 export interface ValidationResult {
-  config: PluginConfig
+  config: WranglerConfig
   warnings: string[]
 }
 

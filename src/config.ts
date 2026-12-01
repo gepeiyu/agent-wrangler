@@ -1,15 +1,15 @@
-import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type {
   Access,
-  PluginConfig,
-  RawPluginConfig,
+  RawWranglerConfig,
   RoleConfig,
   ToolConfig,
   ValidationIssue,
   ValidationResult,
+  WranglerConfig,
 } from './types.js'
 import { ALLOWED_PLACEHOLDERS, findPlaceholders } from './utils.js'
 import { canonicalizeExistingDir } from './workdir.js'
@@ -40,61 +40,19 @@ export class ConfigNotFoundError extends Error {
   }
 }
 
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    await access(filePath)
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function getPrimaryConfigPath(): string {
   return path.join(os.homedir(), '.agent-wrangler', 'config.json')
 }
 
-export function getLegacyConfigPath(): string {
-  const envHome = process.env.DSH_HOME?.trim()
-  const dshHome = envHome && envHome.length > 0 ? path.resolve(envHome) : path.join(os.homedir(), '.dsh')
-  return path.join(dshHome, 'plugins', 'dsh-agent-wrangler', 'config.json')
-}
-
-export interface ResolveConfigPathOptions {
-  /** When true, always resolve default path to ~/.agent-wrangler/config.json instead of falling back to legacy DSH path. */
-  forWrite?: boolean
-}
-
-export async function resolveConfigPath(
-  explicitPath?: string,
-  options: ResolveConfigPathOptions = {},
-): Promise<string> {
+export async function resolveConfigPath(explicitPath?: string): Promise<string> {
   if (explicitPath && explicitPath.trim().length > 0) {
     return path.resolve(explicitPath)
   }
-  const primaryEnv = process.env.AGENT_WRANGLER_CONFIG?.trim()
-  if (primaryEnv && primaryEnv.length > 0) {
-    return path.resolve(primaryEnv)
+  const envPath = process.env.AGENT_WRANGLER_CONFIG?.trim()
+  if (envPath && envPath.length > 0) {
+    return path.resolve(envPath)
   }
-  const legacyEnv = process.env.DSH_AGENT_WRANGLER_CONFIG?.trim()
-  if (legacyEnv && legacyEnv.length > 0) {
-    return path.resolve(legacyEnv)
-  }
-
-  const primaryPath = getPrimaryConfigPath()
-  if (options.forWrite) {
-    return primaryPath
-  }
-
-  if (await fileExists(primaryPath)) {
-    return primaryPath
-  }
-
-  const legacyPath = getLegacyConfigPath()
-  if (await fileExists(legacyPath)) {
-    return legacyPath
-  }
-
-  return primaryPath
+  return getPrimaryConfigPath()
 }
 
 export async function getConfigMtimeMs(configPath: string): Promise<number | null> {
@@ -703,11 +661,11 @@ export async function validateConfig(
 
 export async function loadConfig(explicitPath?: string): Promise<{
   configPath: string
-  raw: RawPluginConfig
-  config: PluginConfig
+  raw: RawWranglerConfig
+  config: WranglerConfig
   warnings: string[]
 }> {
-  const configPath = await resolveConfigPath(explicitPath, { forWrite: false })
+  const configPath = await resolveConfigPath(explicitPath)
   let text: string
   try {
     text = await readFile(configPath, 'utf8')
@@ -733,22 +691,22 @@ export async function loadConfig(explicitPath?: string): Promise<{
   const { config, warnings } = await validateConfig(parsed)
   return {
     configPath,
-    raw: parsed as RawPluginConfig,
+    raw: parsed as RawWranglerConfig,
     config,
     warnings,
   }
 }
 
 export async function saveConfig(
-  raw: RawPluginConfig,
+  raw: RawWranglerConfig,
   explicitPath?: string,
 ): Promise<{
   configPath: string
-  config: PluginConfig
+  config: WranglerConfig
   warnings: string[]
 }> {
   const { config, warnings } = await validateConfig(raw)
-  const configPath = await resolveConfigPath(explicitPath, { forWrite: true })
+  const configPath = await resolveConfigPath(explicitPath)
   const dir = path.dirname(configPath)
   await mkdir(dir, { recursive: true })
 

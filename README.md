@@ -6,7 +6,7 @@
 
 **Universal MCP Server, Open Agent Skill & CLI for Multi-Agent Orchestration**
 
-Orchestrate local headless coding CLI agents — **Antigravity (`agy`)**, **Codex**, **Claude Code**, **Cursor (`agent`)**, **Qoder (`qodercli`)**, or any custom CLI — from **any** MCP-compatible agent or harness, with role-based routing, session continuity, and strict directory sandboxing.
+Orchestrate local headless coding CLI agents — **Antigravity (`agy`)**, **Codex**, **Claude Code**, **Cursor (`agent`)**, **Qoder (`qodercli`)**, or any custom CLI — from **any** MCP-compatible agent or harness, with role-based routing, session continuity, configurable write policies, and strict directory sandboxing.
 
 [![CI](https://github.com/gepeiyu/agent-wrangler/actions/workflows/ci.yml/badge.svg)](https://github.com/gepeiyu/agent-wrangler/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -25,8 +25,10 @@ Orchestrate local headless coding CLI agents — **Antigravity (`agy`)**, **Code
 
 Every coding agent excels at different tasks — long-context architecture planning, fast cross-file code execution, independent cross-model code review, or repo-scale refactoring. Instead of locking you into one harness or hardcoding brittle pipelines, **Agent Wrangler** exposes a clean, host-agnostic **MCP Server + Agent Skill** layer so **any host agent** can delegate to **any local headless CLI worker** on demand:
 
-- **Truly Host-Agnostic**: Works seamlessly from **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, **Qoder**, **OpenCode**, **DSH**, or any MCP-compatible client.
+- **Truly Host-Agnostic**: Works identically from **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, **Qoder**, **OpenCode**, or any MCP-compatible client — zero host-specific plugin boilerplate.
 - **Open Agent Skill Included**: Ships [`skills/agent-wrangler/SKILL.md`](./skills/agent-wrangler/SKILL.md) following the open Agent Skills specification (`npx skills add`, `~/.agents/skills/`, `.agents/skills/`, plus per-client skill directories).
+- **Automatic Local CLI Detection**: `init` and `setup <host>` automatically detect which CLIs are installed on your `PATH` (and exclude the host itself during `setup <host>`), so `check` passes cleanly out of the box.
+- **Configurable Per-Agent Write Policies (`full` / `safe`)**: Defaults to autonomous non-blocking `full` write flags (since headless MCP subprocesses cannot prompt for interactive approval), while letting you switch any or all tools to sandboxed `safe` mode via `--write-policy` or `agent-wrangler policy <tool|all> <full|safe>`.
 - **Session Continuity by Slot**: Roles sharing a `sessionSlot` automatically resume the same external session (e.g. `review` resumes `planning`'s `agy` conversation; `rework` resumes `execution`'s `codex` thread), with automatic fallback + explicit `fallback=true` metadata if an upstream session expires.
 - **Zero-Shell & Directory Hardening**: Every subprocess runs with `shell: false` (including safe Windows `.cmd` shim resolution), `workdir` is enforced via `realpath` against `security.allowedRoots`, and readonly roles automatically diff `git status` before/after execution to alert on unexpected file mutations.
 - **Hot Reload & Cancellation**: Reloads `config.json` automatically on mtime changes and propagates MCP `notifications/cancelled` signals to terminate running child process trees cleanly.
@@ -41,13 +43,13 @@ flowchart LR
     H1["Antigravity (App / IDE / agy)"]
     H2["Claude Code / Codex CLI"]
     H3["Cursor / Qoder (IDE & CLI)"]
-    H4["OpenCode / DSH / Any MCP Client"]
+    H4["OpenCode / Any MCP Client"]
   end
 
   subgraph Core["agent-wrangler (Universal MCP + Skill)"]
     SK["skills/agent-wrangler/SKILL.md\n(Orchestration SOP)"]
     MCP["agent-wrangler-mcp\n(stdio MCP Server)"]
-    CFG["~/.agent-wrangler/config.json\n(Tools · Roles · allowedRoots)"]
+    CFG["~/.agent-wrangler/config.json\n(Tools · Roles · Policies · allowedRoots)"]
   end
 
   subgraph Workers["Local Headless CLI Workers"]
@@ -80,48 +82,57 @@ npm run build
 
 ### 2. One-Step Setup for Your Host
 
-`setup <host>` initializes `~/.agent-wrangler/config.json` (if missing) with **complementary default presets** so your host avoids redundant self-calls, registers (or prints) the MCP server, and installs the universal `SKILL.md`:
+`setup <host>` auto-detects installed worker CLIs on your `PATH` (excluding the host itself), creates `~/.agent-wrangler/config.json` if missing, registers (or prints) the MCP server, and installs the universal `SKILL.md`:
 
 ```bash
-# Antigravity (default presets: codex,claude)
+# Antigravity (registers via agy mcp add + installs skill)
 node dist/cli.js setup agy --root /path/to/projects
 
-# Claude Code (default presets: antigravity,codex)
+# Claude Code (registers via claude mcp add + installs skill)
 node dist/cli.js setup claude --root /path/to/projects
 
-# Codex CLI (default presets: antigravity,claude)
+# Codex CLI (registers via codex mcp add + installs skill)
 node dist/cli.js setup codex --root /path/to/projects
 
 # Cursor (auto-merges ~/.cursor/mcp.json + installs ~/.cursor/skills/agent-wrangler/SKILL.md)
 node dist/cli.js setup cursor --root /path/to/projects
 
-# Qoder CLI / IDE (runs qodercli mcp add, or prints Qoder IDE JSON fallback + installs ~/.qoder/skills/)
+# Qoder CLI / IDE (runs qodercli mcp add or prints Qoder IDE JSON fallback + installs ~/.qoder/skills/)
 node dist/cli.js setup qoder --root /path/to/projects
 
-# Any other MCP host (OpenCode, DSH, Cline, Windsurf, custom harness)
+# Any other MCP host (OpenCode, Cline, Windsurf, custom harness)
 node dist/cli.js setup generic --root /path/to/projects
 ```
 
-> **Useful flags**: `--presets antigravity,codex,claude,cursor,qoder` (or `--presets all`), `--scope user|project|local`, `--print-only`, `--no-skill`, `--use-global-bin`.
+> **Useful flags**:
+> - `--presets antigravity,codex,claude,cursor,qoder` (or `--presets all`) to override auto-detection
+> - `--write-policy full|safe|tool=policy,...` (e.g. `--write-policy safe,codex=full`)
+> - `--scope user|project|local`, `--print-only`, `--no-skill`, `--use-global-bin`
 >
 > **Open Agent Skills CLI**: You can also install the skill directly into all detected agents with `npx skills add gepeiyu/agent-wrangler -g`.
->
-> **Optional Antigravity Plugin Bundle**: Antigravity users can optionally run `agy plugin install ./antigravity-plugin` to bundle MCP config, rules, logo, and the synchronized `SKILL.md`.
 
 ---
 
-## Compatibility & Compliance Matrix
+## Compatibility, Compliance & Write Policies
 
 Agent Wrangler only invokes **unmodified official local CLIs** through their supported headless interfaces:
 
-| Agent / CLI | As Host | As Worker | Notes & Terms Boundaries |
-| --- | :---: | :---: | --- |
-| **Antigravity (`agy`)** | `setup agy` | `agy -p` | Google's updated Antigravity terms explicitly permit calling the unmodified `agy` harness as a tool/subagent from other harnesses. Never extract OAuth tokens, repurpose as a raw model proxy, or pool accounts. |
-| **Codex (`codex`)** | `setup codex` | `codex exec` | Uses `--sandbox read-only` / `--sandbox workspace-write` and stdin prompts with `--output-last-message`. |
-| **Claude Code (`claude`)** | `setup claude` | `claude -p` | When invoked as a headless worker from external orchestrators, use a standard pay-as-you-go or third-party compatible API key rather than restricted consumer subscription OAuth. |
-| **Cursor (`agent`)** | `setup cursor` | `agent -p --trust` | Host setup safely merges `~/.cursor/mcp.json` (or `.cursor/mcp.json`) and installs `.cursor/skills/`. Worker uses `--mode plan` (readonly) and `--force` (write). |
-| **Qoder (`qodercli` / IDE)** | `setup qoder` | `qodercli -p` | Host setup uses `qodercli mcp add` (or prints Qoder IDE JSON) and installs `.qoder/skills/`. Worker uses `--permission-mode dont_ask` / `accept_edits`. |
-| **Any MCP Harness** | `setup generic` / `mcp-config` | Custom `tools[]` | Supports OpenCode, DSH, Cline, Windsurf, Roo Code, Claude Desktop, or any custom CLI defined in `config.json`. |
+| Agent / CLI | As Host | As Worker | `full` Write Policy (Default) | `safe` Write Policy | Notes & Terms Boundaries |
+| --- | :---: | :---: | --- | --- | --- |
+| **Antigravity (`agy`)** | `setup agy` | `agy -p` | `--dangerously-skip-permissions` | `--mode accept-edits` | Google's Antigravity terms permit calling the unmodified `agy` harness as a tool/subagent from other harnesses. Never extract OAuth tokens, repurpose as a raw model proxy, or pool accounts. |
+| **Codex (`codex`)** | `setup codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | `--full-auto` | Uses `--sandbox read-only` for readonly roles, stdin prompts, and `--output-last-message`. |
+| **Claude Code (`claude`)** | `setup claude` | `claude -p` | `--dangerously-skip-permissions` | `--permission-mode acceptEdits` | When invoked as a headless worker from external orchestrators, use a standard pay-as-you-go or third-party compatible API key rather than restricted consumer subscription OAuth. |
+| **Cursor (`agent`)** | `setup cursor` | `agent -p --trust` | `--force` | `[]` | Host setup safely merges `~/.cursor/mcp.json` (or `.cursor/mcp.json`) and installs `.cursor/skills/`. Readonly uses `--mode plan`. |
+| **Qoder (`qodercli` / IDE)** | `setup qoder` | `qodercli -p` | `--yolo` | `--permission-mode accept_edits` | Host setup uses `qodercli mcp add` (or prints Qoder IDE JSON) and installs `.qoder/skills/`. Readonly uses `--permission-mode dont_ask`. |
+| **Any MCP Harness** | `setup generic` / `mcp-config` | Custom `tools[]` | Custom `accessArgs.write` | Custom `accessArgs.write` | Supports OpenCode, Cline, Windsurf, Roo Code, Claude Desktop, or any custom CLI in `config.json`. |
+
+Switch write policies for any built-in tool (or all configured built-in tools) at any time:
+
+```bash
+agent-wrangler policy codex safe
+agent-wrangler policy claude full
+agent-wrangler policy all safe
+```
 
 ---
 
@@ -138,7 +149,7 @@ Agent Wrangler only invokes **unmodified official local CLIs** through their sup
 
 ---
 
-## Built-In Roles & CLI Presets
+## Built-In Roles & CLI Reference
 
 ### Default Roles (auto-selected for enabled presets)
 
@@ -156,7 +167,8 @@ Agent Wrangler only invokes **unmodified official local CLIs** through their sup
 ### CLI Reference
 
 ```bash
-agent-wrangler init --root /path/to/projects [--presets antigravity,codex,claude | all] [--host <host>]
+agent-wrangler init --root /path/to/projects [--presets <list|all>] [--host <host>] [--write-policy <spec>]
+agent-wrangler policy <tool|all> <full|safe>      # Switch write policy without hand-editing flags
 agent-wrangler check                              # Validate config & probe CLI binaries
 agent-wrangler test <toolName>                    # Isolated 4-step create -> resume memory roundtrip test
 agent-wrangler preview                            # Preview exact wrangle_agent tool description & lint hints
@@ -170,8 +182,8 @@ agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> --root /path/to/pro
 
 ## Configuration & Security Model
 
-- **Config lookup order**: `--config <path>` → `AGENT_WRANGLER_CONFIG` → `DSH_AGENT_WRANGLER_CONFIG` → `~/.agent-wrangler/config.json` (with automatic read fallback to legacy `~/.dsh/plugins/dsh-agent-wrangler/config.json`).
-- **Project sessions**: Stored per project in `<workdir>/.agent-wrangler/sessions.json` (add `.agent-wrangler/` to `.gitignore`; seamlessly reads legacy `.dsh-agent-wrangler/` if already present).
+- **Config lookup order**: `--config <path>` → `AGENT_WRANGLER_CONFIG` → `~/.agent-wrangler/config.json`.
+- **Project sessions**: Stored per project in `<workdir>/.agent-wrangler/sessions.json` (add `.agent-wrangler/` to `.gitignore`).
 - **Hardened execution**:
   1. `security.allowedRoots` is mandatory — there is no "allow any directory" default; `realpath` prevents symlink and sibling-prefix escapes.
   2. All CLIs spawn with `shell: false` (preventing shell injection), with built-in Windows `.cmd` npm shim resolution.
@@ -186,7 +198,6 @@ agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> --root /path/to/pro
 npm run typecheck         # Strict TypeScript checks
 npm run build             # Compile to dist/
 npm test                  # Run full Vitest unit, workflow, preset & MCP integration suite
-npm run validate:plugin   # Validate optional antigravity-plugin bundle (requires agy CLI)
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) and [CHANGELOG.md](./CHANGELOG.md).

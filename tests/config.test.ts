@@ -5,16 +5,17 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   ConfigValidationError,
   getConfigMtimeMs,
+  getPrimaryConfigPath,
   loadConfig,
   resolveConfigPath,
   saveConfig,
   validateConfig,
 } from '../src/config.js'
-import type { RawPluginConfig } from '../src/types.js'
+import type { RawWranglerConfig } from '../src/types.js'
 
 let tmpRoot: string
 
-function makeValidConfig(allowedRoot: string): RawPluginConfig {
+function makeValidConfig(allowedRoot: string): RawWranglerConfig {
   return {
     tools: [
       {
@@ -272,22 +273,19 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
     expect(res.warnings.some((w) => w.includes('roles[0].description'))).toBe(true)
   })
 
-  it('resolves config path with explicit > AGENT_WRANGLER_CONFIG > DSH_AGENT_WRANGLER_CONFIG priority and reports mtimeMs', async () => {
+  it('resolves config path with explicit > AGENT_WRANGLER_CONFIG > ~/.agent-wrangler/config.json priority and reports mtimeMs', async () => {
     const prevPrimary = process.env.AGENT_WRANGLER_CONFIG
-    const prevLegacy = process.env.DSH_AGENT_WRANGLER_CONFIG
     try {
       const explicitFile = path.join(tmpRoot, 'explicit.json')
       const primaryEnvFile = path.join(tmpRoot, 'primary-env.json')
-      const legacyEnvFile = path.join(tmpRoot, 'legacy-env.json')
 
       process.env.AGENT_WRANGLER_CONFIG = primaryEnvFile
-      process.env.DSH_AGENT_WRANGLER_CONFIG = legacyEnvFile
 
       expect(await resolveConfigPath(explicitFile)).toBe(path.resolve(explicitFile))
       expect(await resolveConfigPath()).toBe(path.resolve(primaryEnvFile))
 
       delete process.env.AGENT_WRANGLER_CONFIG
-      expect(await resolveConfigPath()).toBe(path.resolve(legacyEnvFile))
+      expect(await resolveConfigPath()).toBe(getPrimaryConfigPath())
 
       expect(await getConfigMtimeMs(path.join(tmpRoot, 'missing-config.json'))).toBeNull()
       await writeFile(explicitFile, '{}', 'utf8')
@@ -297,8 +295,6 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
     } finally {
       if (prevPrimary === undefined) delete process.env.AGENT_WRANGLER_CONFIG
       else process.env.AGENT_WRANGLER_CONFIG = prevPrimary
-      if (prevLegacy === undefined) delete process.env.DSH_AGENT_WRANGLER_CONFIG
-      else process.env.DSH_AGENT_WRANGLER_CONFIG = prevLegacy
     }
   })
 })

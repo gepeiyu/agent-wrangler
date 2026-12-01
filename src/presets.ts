@@ -1,13 +1,44 @@
-import type { RawPluginConfig, RoleConfig, ToolConfig } from './types.js'
+import { resolveExecutable } from './process.js'
+import type { RawWranglerConfig, RoleConfig, ToolConfig } from './types.js'
 
 export type HostTarget = 'agy' | 'claude' | 'codex' | 'cursor' | 'qoder' | 'generic'
 
 export const ALL_PRESET_NAMES = ['antigravity', 'codex', 'claude', 'cursor', 'qoder'] as const
+export type PresetName = (typeof ALL_PRESET_NAMES)[number]
 
-export const TOOL_PRESETS: Record<string, ToolConfig> = {
+export type WritePolicy = 'full' | 'safe'
+export type WritePolicyMap = Partial<Record<string, WritePolicy>>
+
+export const CONFIG_SCHEMA_URL =
+  'https://raw.githubusercontent.com/gepeiyu/agent-wrangler/main/config.schema.json'
+
+export const WRITE_POLICY_ARGS: Record<PresetName, Record<WritePolicy, string[]>> = {
+  antigravity: {
+    full: ['--dangerously-skip-permissions'],
+    safe: ['--mode', 'accept-edits'],
+  },
+  codex: {
+    full: ['--dangerously-bypass-approvals-and-sandbox'],
+    safe: ['--full-auto'],
+  },
+  claude: {
+    full: ['--dangerously-skip-permissions'],
+    safe: ['--permission-mode', 'acceptEdits'],
+  },
+  cursor: {
+    full: ['--force'],
+    safe: [],
+  },
+  qoder: {
+    full: ['--yolo'],
+    safe: ['--permission-mode', 'accept_edits'],
+  },
+}
+
+export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
   antigravity: {
     name: 'antigravity',
-    description: '长上下文架构规划、复杂推理与代码审查强，支持 agy 无头调用',
+    description: 'Strong long-context architecture planning, reasoning, and code review via agy CLI',
     command: 'agy',
     promptVia: 'argv',
     createTemplate: [
@@ -32,14 +63,14 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
     ],
     accessArgs: {
       readonly: ['--mode', 'plan'],
-      write: ['--dangerously-skip-permissions'],
+      write: [...WRITE_POLICY_ARGS.antigravity.full],
     },
     result: { from: 'json', path: 'response' },
     sessionIdPath: 'conversation_id',
   },
   codex: {
     name: 'codex',
-    description: '代码修改执行快、工程落地准确，适合明确方案后的实现',
+    description: 'Fast, accurate cross-file implementation and targeted fixes once a plan is clear',
     command: 'codex',
     promptVia: 'stdin',
     createTemplate: [
@@ -61,7 +92,7 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
     ],
     accessArgs: {
       readonly: ['--sandbox', 'read-only'],
-      write: ['--sandbox', 'workspace-write'],
+      write: [...WRITE_POLICY_ARGS.codex.full],
     },
     result: { from: 'file' },
     sessionIdPath: 'thread_id',
@@ -69,7 +100,7 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
   },
   claude: {
     name: 'claude',
-    description: '复杂重构与跨模型复核稳健（需第三方 API Key）',
+    description: 'Strong complex refactoring and cross-model review (requires API key)',
     command: 'claude',
     promptVia: 'stdin',
     createTemplate: ['-p', '--output-format', 'json', '{{accessArgs}}'],
@@ -83,14 +114,14 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
     ],
     accessArgs: {
       readonly: ['--permission-mode', 'plan'],
-      write: ['--permission-mode', 'acceptEdits'],
+      write: [...WRITE_POLICY_ARGS.claude.full],
     },
     result: { from: 'json', path: 'result' },
     sessionIdPath: 'session_id',
   },
   cursor: {
     name: 'cursor',
-    description: '仓库级检索与局部编辑响应快，需先安装 Cursor CLI Agent',
+    description: 'Fast repo-level search and localized edits via Cursor CLI Agent',
     command: 'agent',
     promptVia: 'argv',
     createTemplate: ['-p', '--trust', '{{accessArgs}}', '--output-format', 'json', '{{prompt}}'],
@@ -106,7 +137,7 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
     ],
     accessArgs: {
       readonly: ['--mode', 'plan'],
-      write: ['--force'],
+      write: [...WRITE_POLICY_ARGS.cursor.full],
     },
     result: { from: 'json', path: 'result' },
     sessionIdPath: 'session_id',
@@ -114,7 +145,7 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
   },
   qoder: {
     name: 'qoder',
-    description: '工程级代码理解与多文件重构强，需先安装 Qoder CLI (qodercli)',
+    description: 'Project-wide code understanding and multi-file refactoring via qodercli',
     command: 'qodercli',
     promptVia: 'argv',
     createTemplate: ['-p', '{{prompt}}', '--output-format', 'json', '{{accessArgs}}'],
@@ -129,7 +160,7 @@ export const TOOL_PRESETS: Record<string, ToolConfig> = {
     ],
     accessArgs: {
       readonly: ['--permission-mode', 'dont_ask'],
-      write: ['--permission-mode', 'accept_edits'],
+      write: [...WRITE_POLICY_ARGS.qoder.full],
     },
     result: { from: 'json', path: 'result' },
     sessionIdPath: 'session_id',
@@ -143,7 +174,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'planning',
     access: 'readonly',
     description:
-      '适用：复杂需求拆解、架构权衡与实现方案规划。不适用：简单改动或直接改代码。前置：已有明确业务目标或背景。产出：结构化设计方案与实施步骤。',
+      'Use for: architecture design and implementation planning. Avoid: trivial edits or coding. Precondition: clear goal. Output: structured design and step-by-step plan.',
   },
   {
     name: 'review',
@@ -151,7 +182,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'planning',
     access: 'readonly',
     description:
-      '适用：对代码改动或实现方案做深度只读审查（自动复用 planning 会话）。不适用：直接修改代码。前置：已有待审查的方案或工作区改动。产出：缺陷清单与改进建议。',
+      'Use for: deep readonly review of plans or diffs (resumes planning slot). Avoid: editing files. Precondition: plan or workspace diff. Output: prioritized issues and fixes.',
   },
   {
     name: 'execution',
@@ -159,7 +190,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'execution',
     access: 'write',
     description:
-      '适用：方案已明确、需要实际修改代码的任务。不适用：简单改动或需求尚未明确时。前置：已有明确目标或规划结论。产出：代码改动与验证摘要。',
+      'Use for: multi-file code implementation from a clear plan. Avoid: trivial edits or vague tasks. Precondition: clear goal/plan. Output: code changes and test summary.',
   },
   {
     name: 'rework',
@@ -167,7 +198,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'execution',
     access: 'write',
     description:
-      '适用：按主代理或审查角色给出的意见进行针对性整改（自动复用执行会话）。不适用：首次开发或纯只读审查。前置：已有审查意见清单。产出：整改后的代码改动与复验结果。',
+      'Use for: targeted fixes from review or test feedback (resumes execution slot). Avoid: greenfield work or reviews. Precondition: issue list. Output: fixes and test results.',
   },
   {
     name: 'claude_exec',
@@ -175,7 +206,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'claude_exec',
     access: 'write',
     description:
-      '适用：复杂重构、棘手排障或高难度代码实现（第三方 Key）。不适用：简单改动或纯只读评审。前置：已有明确目标与上下文。产出：代码改动与验证摘要。',
+      'Use for: complex refactoring, tricky debugging, or hard edits (API key). Avoid: trivial edits or reviews. Precondition: clear scope. Output: code changes and summary.',
   },
   {
     name: 'second_opinion',
@@ -183,7 +214,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'second_opinion',
     access: 'readonly',
     description:
-      '适用：对关键方案或已完成改动做只读跨模型交叉审查。不适用：直接修改代码或常规简单审查。前置：已有方案文本或工作区改动。产出：风险点与改进建议清单。',
+      'Use for: cross-model readonly review of critical architecture or diffs. Avoid: editing code or routine checks. Precondition: plan or diff. Output: risks and advice.',
   },
   {
     name: 'cursor_exec',
@@ -191,7 +222,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'cursor_exec',
     access: 'write',
     description:
-      '适用：需要 Cursor Agent 仓库级检索与局部快速编码修改的任务。不适用：简单单行改动或纯只读问答。前置：已有明确目标与改动边界。产出：代码改动与验证摘要。',
+      'Use for: fast repo-level search and localized edits via Cursor Agent. Avoid: trivial edits or Q&A. Precondition: clear goal and bounds. Output: edits and summary.',
   },
   {
     name: 'qoder_exec',
@@ -199,9 +230,13 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'qoder_exec',
     access: 'write',
     description:
-      '适用：需要 Qoder CLI 工程级上下文理解、多文件开发或重构的任务。不适用：简单单行改动或纯只读问答。前置：已有明确目标与改动边界。产出：代码改动与验证摘要。',
+      'Use for: project-wide code comprehension and multi-file edits via Qoder CLI. Avoid: trivial edits or Q&A. Precondition: clear scope. Output: edits and summary.',
   },
 ]
+
+export function isPresetName(name: string): name is PresetName {
+  return (ALL_PRESET_NAMES as readonly string[]).includes(name)
+}
 
 export function normalizePresetName(raw: string): string {
   const lower = raw.trim().toLowerCase()
@@ -233,7 +268,25 @@ export function expandPresetNames(rawNames: readonly string[]): string[] {
   return result
 }
 
-export function getDefaultPresetsForHost(host?: HostTarget): string[] {
+export function hostToPresetName(host?: HostTarget): PresetName | undefined {
+  switch (host) {
+    case 'agy':
+      return 'antigravity'
+    case 'claude':
+      return 'claude'
+    case 'codex':
+      return 'codex'
+    case 'cursor':
+      return 'cursor'
+    case 'qoder':
+      return 'qoder'
+    case 'generic':
+    case undefined:
+      return undefined
+  }
+}
+
+export function getDefaultPresetsForHost(host?: HostTarget): PresetName[] {
   switch (host) {
     case 'agy':
       return ['codex', 'claude']
@@ -249,27 +302,123 @@ export function getDefaultPresetsForHost(host?: HostTarget): string[] {
   }
 }
 
-export function clonePreset(name: string): ToolConfig | undefined {
-  const preset = TOOL_PRESETS[normalizePresetName(name)]
-  return preset ? structuredClone(preset) : undefined
+export function getWritePolicyArgs(toolName: string, policy: WritePolicy): string[] | undefined {
+  const normalized = normalizePresetName(toolName)
+  if (!isPresetName(normalized)) return undefined
+  return [...WRITE_POLICY_ARGS[normalized][policy]]
+}
+
+export function applyWritePolicy(tool: ToolConfig, policy: WritePolicy): boolean {
+  const writeArgs = getWritePolicyArgs(tool.name, policy)
+  if (!writeArgs) return false
+  const readonlyArgs = tool.accessArgs?.readonly
+    ? [...tool.accessArgs.readonly]
+    : [...(TOOL_PRESETS[normalizePresetName(tool.name) as PresetName]?.accessArgs?.readonly ?? [])]
+  tool.accessArgs = {
+    readonly: readonlyArgs,
+    write: writeArgs,
+  }
+  return true
+}
+
+export function parseWritePolicySpec(raw: string): {
+  defaultPolicy?: WritePolicy
+  perTool: WritePolicyMap
+} {
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (items.length === 0) {
+    throw new Error('Empty --write-policy value. Expected "full", "safe", or "tool=full|safe,...".')
+  }
+
+  let defaultPolicy: WritePolicy | undefined
+  const perTool: WritePolicyMap = {}
+
+  for (const item of items) {
+    const eqIdx = item.indexOf('=')
+    if (eqIdx === -1) {
+      const lowered = item.toLowerCase()
+      if (lowered !== 'full' && lowered !== 'safe') {
+        throw new Error(
+          `Invalid write policy "${item}". Expected "full", "safe", or "<tool>=full|safe".`,
+        )
+      }
+      defaultPolicy = lowered
+      continue
+    }
+
+    const rawTool = item.slice(0, eqIdx).trim()
+    const rawPolicy = item.slice(eqIdx + 1).trim().toLowerCase()
+    const toolName = normalizePresetName(rawTool)
+    if (!isPresetName(toolName)) {
+      throw new Error(
+        `Unknown tool "${rawTool}" in --write-policy. Built-in presets: ${ALL_PRESET_NAMES.join(', ')}`,
+      )
+    }
+    if (rawPolicy !== 'full' && rawPolicy !== 'safe') {
+      throw new Error(
+        `Invalid policy "${rawPolicy}" for tool "${toolName}". Expected "full" or "safe".`,
+      )
+    }
+    perTool[toolName] = rawPolicy
+  }
+
+  return { defaultPolicy, perTool }
+}
+
+export async function detectInstalledPresets(options?: {
+  excludeHost?: HostTarget
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+}): Promise<PresetName[]> {
+  const excluded = hostToPresetName(options?.excludeHost)
+  const candidates = ALL_PRESET_NAMES.filter((name) => name !== excluded)
+  const checks = await Promise.all(
+    candidates.map(async (name) => {
+      const preset = TOOL_PRESETS[name]
+      try {
+        await resolveExecutable(preset.command, options?.env ?? process.env, options?.platform)
+        return name
+      } catch {
+        return null
+      }
+    }),
+  )
+  return checks.filter((name): name is PresetName => name !== null)
+}
+
+export function clonePreset(name: string, writePolicy: WritePolicy = 'full'): ToolConfig | undefined {
+  const normalized = normalizePresetName(name)
+  if (!isPresetName(normalized)) return undefined
+  const copy = structuredClone(TOOL_PRESETS[normalized])
+  applyWritePolicy(copy, writePolicy)
+  return copy
 }
 
 export function createStarterConfig(options: {
   allowedRoots: string[]
   presetNames?: string[]
   host?: HostTarget
-}): RawPluginConfig {
+  writePolicy?: WritePolicy
+  writePolicies?: WritePolicyMap
+}): RawWranglerConfig {
+  const defaultPolicy: WritePolicy = options.writePolicy ?? 'full'
   const names =
     options.presetNames && options.presetNames.length > 0
       ? expandPresetNames(options.presetNames)
       : getDefaultPresetsForHost(options.host)
   const tools: ToolConfig[] = []
   for (const name of names) {
-    const preset = clonePreset(name)
+    const normalized = normalizePresetName(name)
+    const policy = options.writePolicies?.[normalized] ?? defaultPolicy
+    const preset = clonePreset(normalized, policy)
     if (preset) tools.push(preset)
   }
   if (tools.length === 0) {
-    tools.push(structuredClone(TOOL_PRESETS.codex!))
+    const fallbackPolicy = options.writePolicies?.codex ?? defaultPolicy
+    tools.push(clonePreset('codex', fallbackPolicy)!)
   }
 
   const toolSet = new Set(tools.map((t) => t.name))
@@ -284,7 +433,7 @@ export function createStarterConfig(options: {
         sessionSlot: 'execution',
         access: 'write',
         description:
-          '适用：方案已明确、需要实际修改代码的任务。不适用：需求尚未明确时。前置：已有明确目标。产出：代码改动与验证摘要。',
+          'Use for: code changes once requirements are clear. Avoid: ambiguous requests. Precondition: clear goal. Output: code changes and verification summary.',
       },
       {
         name: 'second_opinion',
@@ -292,13 +441,13 @@ export function createStarterConfig(options: {
         sessionSlot: 'second_opinion',
         access: 'readonly',
         description:
-          '适用：对方案或已完成改动做只读交叉审查。不适用：直接修改代码。前置：已有方案或工作区改动。产出：风险与改进建议清单。',
+          'Use for: readonly review of plans or completed diffs. Avoid: modifying code directly. Precondition: plan or workspace diff. Output: risks and recommendations.',
       },
     )
   }
 
   return {
-    $schema: './config.schema.json',
+    $schema: CONFIG_SCHEMA_URL,
     tools,
     roles,
     defaults: {

@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { validateConfig } from '../src/config.js'
-import { buildWrangleDescription } from '../src/description.js'
+import { buildWrangleDescription, lintDescriptions } from '../src/description.js'
 import {
   buildMcpRegisterCommand,
   getBundledSkillFilePath,
@@ -16,12 +16,18 @@ import {
   resolveSkillInstallDirs,
   upsertMcpJsonFile,
 } from '../src/integrations.js'
+import { SERVER_VERSION } from '../src/mcp.js'
 import {
   ALL_PRESET_NAMES,
+  CONFIG_SCHEMA_URL,
   TOOL_PRESETS,
+  WRITE_POLICY_ARGS,
+  applyWritePolicy,
   createStarterConfig,
+  detectInstalledPresets,
   expandPresetNames,
   getDefaultPresetsForHost,
+  parseWritePolicySpec,
   type HostTarget,
 } from '../src/presets.js'
 import { extractResult, extractSessionId, renderTemplate } from '../src/utils.js'
@@ -39,19 +45,117 @@ afterAll(async () => {
   await rm(tmpRoot, { recursive: true, force: true })
 })
 
-describe('Universal Presets & Host-Agnostic Descriptions', () => {
-  it('validates all 5 presets together via --presets all and maps at least one role per tool', async () => {
+describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descriptions', () => {
+  it('validates all 5 presets via --presets all, emits valid schema URL, and passes description lint cleanly', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
+    expect(raw.$schema).toBe(CONFIG_SCHEMA_URL)
     expect(raw.tools.map((t) => t.name)).toEqual([...ALL_PRESET_NAMES])
 
-    const { config } = await validateConfig(raw)
+    const { config, warnings } = await validateConfig(raw)
     for (const toolName of ALL_PRESET_NAMES) {
       expect(config.toolsByName[toolName]).toBeDefined()
       expect(config.roles.some((r) => r.tool === toolName)).toBe(true)
+      expect(config.toolsByName[toolName]!.accessArgs?.write).toEqual(WRITE_POLICY_ARGS[toolName].full)
     }
+
+    // All built-in English descriptions must stay within length limits with zero lint warnings/hints
+    expect(warnings.filter((w) => w.includes('.description'))).toEqual([])
+    expect(lintDescriptions(raw)).toEqual([])
   })
 
-  it('chooses complementary default presets for every supported HostTarget and validates cleanly', async () => {
+  it('supports global and per-tool write policies (full/safe) and in-place applyWritePolicy', async () => {
+    expect(parseWritePolicySpec('safe')).toEqual({ defaultPolicy: 'safe', perTool: {} })
+    expect(parseWritePolicySpec('full')).toEqual({ defaultPolicy: 'full', perTool: {} })
+    expect(parseWritePolicySpec('safe,agy=full,qodercli=full')).toEqual({
+      defaultPolicy: 'safe',
+      perTool: { antigravity: 'full', qoder: 'full' },
+    })
+    expect(() => parseWritePolicySpec('')).toThrow()
+    expect(() => parseWritePolicySpec('bogus')).toThrow()
+    expect(() => parseWritePolicySpec('unknown=safe')).toThrow()
+    expect(() => parseWritePolicySpec('codex=readonly')).toThrow()
+
+    const safeAll = createStarterConfig({
+      allowedRoots: [tmpRoot],
+      presetNames: ['all'],
+      writePolicy: 'safe',
+    })
+    for (const tool of safeAll.tools) {
+      expect(tool.accessArgs?.write).toEqual(
+        WRITE_POLICY_ARGS[tool.name as keyof typeof WRITE_POLICY_ARGS].safe,
+      )
+    }
+
+    const mixed = createStarterConfig({
+      allowedRoots: [tmpRoot],
+      presetNames: ['antigravity', 'codex', 'claude'],
+      writePolicy: 'safe',
+      writePolicies: { claude: 'full' },
+    })
+    expect(mixed.tools.find((t) => t.name === 'antigravity')?.accessArgs?.write).toEqual([
+      '--mode',
+      'accept-edits',
+    ])
+    expect(mixed.tools.find((t) => t.name === 'codex')?.accessArgs?.write).toEqual(['--full-auto'])
+    expect(mixed.tools.find((t) => t.name === 'claude')?.accessArgs?.write).toEqual([
+      '--dangerously-skip-permissions',
+    ])
+
+    const codexTool = mixed.tools.find((t) => t.name === 'codex')!
+    expect(applyWritePolicy(codexTool, 'full')).toBe(true)
+    expect(codexTool.accessArgs?.write).toEqual(['--dangerously-bypass-approvals-and-sandbox'])
+
+    const customTool = { ...codexTool, name: 'my-custom-agent' }
+    expect(applyWritePolicy(customTool, 'safe')).toBe(false)
+  })
+
+  it('auto-detects installed CLIs on PATH and excludes the host itself during setup', async () => {
+    const fakeBinDir = path.join(tmpRoot, 'fake-path-bin')
+    await mkdir(fakeBinDir, { recursive: true })
+
+    const makeFakeBin = async (baseName: string, kind: 'exe' | 'shim' = 'exe') => {
+      if (process.platform === 'win32') {
+        if (kind === 'shim') {
+          const jsPath = path.join(fakeBinDir, `${baseName}.js`)
+          const cmdPath = path.join(fakeBinDir, `${baseName}.cmd`)
+          await writeFile(jsPath, 'console.log("ok")\n', 'utf8')
+          await writeFile(cmdPath, `@echo off\r\n"%_prog%" "%dp0%\\${baseName}.js" %*\r\n`, 'utf8')
+          return
+        }
+        await writeFile(path.join(fakeBinDir, `${baseName}.exe`), 'MZ', 'utf8')
+        return
+      }
+      const filePath = path.join(fakeBinDir, baseName)
+      await writeFile(filePath, '#!/bin/sh\n', 'utf8')
+      await chmod(filePath, 0o755)
+    }
+
+    await makeFakeBin('agy', 'exe')
+    await makeFakeBin('codex', 'shim')
+    await makeFakeBin('qodercli', 'exe')
+
+    const isolatedEnv: NodeJS.ProcessEnv = { PATH: fakeBinDir, Path: fakeBinDir }
+
+    expect(await detectInstalledPresets({ env: isolatedEnv })).toEqual([
+      'antigravity',
+      'codex',
+      'qoder',
+    ])
+    expect(await detectInstalledPresets({ excludeHost: 'agy', env: isolatedEnv })).toEqual([
+      'codex',
+      'qoder',
+    ])
+    expect(await detectInstalledPresets({ excludeHost: 'qoder', env: isolatedEnv })).toEqual([
+      'antigravity',
+      'codex',
+    ])
+
+    const emptyBinDir = path.join(tmpRoot, 'empty-bin')
+    await mkdir(emptyBinDir, { recursive: true })
+    expect(await detectInstalledPresets({ env: { PATH: emptyBinDir, Path: emptyBinDir } })).toEqual([])
+  })
+
+  it('chooses complementary fallback presets for every supported HostTarget and validates cleanly', async () => {
     const expectedByHost: Record<HostTarget, string[]> = {
       agy: ['codex', 'claude'],
       claude: ['antigravity', 'codex'],
@@ -134,19 +238,28 @@ describe('Universal Presets & Host-Agnostic Descriptions', () => {
     })
     expect(qoderResumeArgs).toContain('--resume')
     expect(qoderResumeArgs).toContain('qod-sess-42')
-    expect(qoderResumeArgs).toContain('--permission-mode')
-    expect(qoderResumeArgs).toContain('accept_edits')
+    expect(qoderResumeArgs).toContain('--yolo')
   })
 
-  it('produces host-agnostic wrangle_agent descriptions without hardcoding Antigravity as sole host', async () => {
+  it('produces English host-agnostic descriptions, English SKILL.md, and dynamic SERVER_VERSION', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
     const { config } = await validateConfig(raw)
     const desc = buildWrangleDescription(config)
-    expect(desc).toContain('当前主代理')
-    expect(desc).not.toContain('由主代理（Antigravity）')
+    expect(desc).toContain('host agent')
     expect(desc).toContain('planning')
     expect(desc).toContain('cursor_exec')
     expect(desc).toContain('qoder_exec')
+    expect(/[\u4e00-\u9fff]/.test(desc)).toBe(false)
+
+    const skillText = await readFile(getBundledSkillFilePath(), 'utf8')
+    expect(skillText).toContain('name: agent-wrangler')
+    expect(/[\u4e00-\u9fff]/.test(skillText)).toBe(false)
+    expect(skillText.toLowerCase()).not.toContain('dsh')
+
+    const pkg = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8')) as {
+      version: string
+    }
+    expect(SERVER_VERSION).toBe(pkg.version)
   })
 })
 
@@ -242,12 +355,10 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     const mcpFile = path.join(fakeHome, '.cursor', 'mcp.json')
     const entry1 = { command: 'node', args: ['/a/mcp.js'], env: { AGENT_WRANGLER_CONFIG: '/cfg1.json' } }
 
-    // 1. Creates new file
     const first = await upsertMcpJsonFile(mcpFile, entry1)
     expect(first.existed).toBe(false)
     expect(first.replaced).toBe(false)
 
-    // 2. Preserves sibling servers and unrelated top-level keys on merge
     await writeFile(
       mcpFile,
       JSON.stringify({
@@ -270,7 +381,6 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(parsedAfterMerge.mcpServers.existing).toEqual({ command: 'npx', args: ['some-server'] })
     expect(parsedAfterMerge.mcpServers['agent-wrangler']).toEqual(entry1)
 
-    // 3. Replaces existing entry cleanly
     const entry2 = { command: 'agent-wrangler-mcp', args: [], env: { AGENT_WRANGLER_CONFIG: '/cfg2.json' } }
     const replaced = await upsertMcpJsonFile(mcpFile, entry2)
     expect(replaced.replaced).toBe(true)
@@ -279,7 +389,6 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     }
     expect(parsedAfterReplace.mcpServers['agent-wrangler']).toEqual(entry2)
 
-    // 4. Rejects corrupted JSON without overwriting
     const brokenFile = path.join(tmpRoot, 'broken-mcp.json')
     await writeFile(brokenFile, '{ invalid json', 'utf8')
     await expect(upsertMcpJsonFile(brokenFile, entry1)).rejects.toThrow('not valid JSON')
@@ -301,7 +410,6 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     ])
 
     const projectAllDirs = resolveSkillInstallDirs('all', 'project', { homeDir: fakeHome, cwd: fakeCwd })
-    // agents & agy both map to <cwd>/.agents/skills/agent-wrangler and are deduplicated
     expect(projectAllDirs).toHaveLength(5)
     expect(projectAllDirs).toContain(path.join(fakeCwd, '.qoder', 'skills', 'agent-wrangler'))
     expect(projectAllDirs).toContain(path.join(fakeCwd, '.cursor', 'skills', 'agent-wrangler'))
@@ -321,14 +429,5 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(customInstalled.installedFiles).toEqual([
       path.join(customParent, 'agent-wrangler', 'SKILL.md'),
     ])
-  })
-
-  it('keeps skills/agent-wrangler/SKILL.md and antigravity-plugin/skills/agent-wrangler/SKILL.md byte-for-byte identical', async () => {
-    const rootSkill = await readFile(path.join(repoRoot, 'skills', 'agent-wrangler', 'SKILL.md'), 'utf8')
-    const pluginSkill = await readFile(
-      path.join(repoRoot, 'antigravity-plugin', 'skills', 'agent-wrangler', 'SKILL.md'),
-      'utf8',
-    )
-    expect(pluginSkill).toBe(rootSkill)
   })
 })

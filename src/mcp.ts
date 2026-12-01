@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -20,18 +20,32 @@ import {
 import { buildWrangleDescription, formatHeader } from './description.js'
 import { probeToolBinary } from './probe.js'
 import { clearSlot, listSlots } from './session-store.js'
-import type { PluginConfig, RawPluginConfig } from './types.js'
+import type { RawWranglerConfig, WranglerConfig } from './types.js'
 import { resolveWorkdir } from './workdir.js'
 import { executeWrangle } from './wrangler.js'
 
 const SERVER_NAME = 'agent-wrangler'
-const SERVER_VERSION = '0.3.0'
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json')
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim()
+    }
+  } catch {
+    // Fallback if package.json is unavailable
+  }
+  return '0.0.0'
+}
+
+export const SERVER_VERSION = readPackageVersion()
 
 interface ConfigCache {
   configPath: string | null
   mtimeMs: number | null
-  config: PluginConfig | null
-  raw: RawPluginConfig | null
+  config: WranglerConfig | null
+  raw: RawWranglerConfig | null
   warnings: string[]
   loadError: Error | null
 }
@@ -43,7 +57,7 @@ function formatConfigGuidance(configPath: string, error: Error): string {
   ]
   if (error instanceof ConfigNotFoundError) {
     lines.push(
-      'Run `agent-wrangler init --root <your-projects-dir>` (optional `--presets antigravity,codex,claude,cursor,qoder`) to create a config file, or set AGENT_WRANGLER_CONFIG.',
+      'Run `agent-wrangler init --root <your-projects-dir>` to auto-detect installed CLIs and create a config file, or set AGENT_WRANGLER_CONFIG.',
     )
   } else if (error instanceof ConfigValidationError) {
     lines.push('Fix the validation errors above and save config.json (changes reload automatically).')
@@ -78,12 +92,12 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
 
   async function getFreshConfig(): Promise<{
     configPath: string
-    config: PluginConfig | null
-    raw: RawPluginConfig | null
+    config: WranglerConfig | null
+    raw: RawWranglerConfig | null
     warnings: string[]
     loadError: Error | null
   }> {
-    const configPath = await resolveConfigPath(options.explicitConfigPath, { forWrite: false })
+    const configPath = await resolveConfigPath(options.explicitConfigPath)
     let mtimeMs: number | null
     try {
       mtimeMs = await getConfigMtimeMs(configPath)
@@ -159,11 +173,14 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
     const state = await getFreshConfig()
     const wrangleDesc = state.config
       ? buildWrangleDescription(state.config)
-      : formatConfigGuidance(state.configPath, state.loadError ?? new ConfigNotFoundError(state.configPath))
+      : formatConfigGuidance(
+          state.configPath,
+          state.loadError ?? new ConfigNotFoundError(state.configPath),
+        )
 
     const roleSchema: Record<string, unknown> = {
       type: 'string',
-      description: '角色名，须在配置中存在',
+      description: 'Configured role name to execute',
     }
     if (state.config) {
       roleSchema.enum = state.config.roles.map((r) => r.name)
@@ -179,19 +196,20 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
             role: roleSchema,
             workdir: {
               type: 'string',
-              description: '项目目录绝对路径，必须位于 security.allowedRoots 内',
+              description: 'Absolute project directory path within security.allowedRoots',
             },
             prompt: {
               type: 'string',
-              description: '发给外部 Agent 的自包含指令（禁止包含密钥或敏感凭证）',
+              description:
+                'Self-contained instructions for the external agent (never include API keys, tokens, or secrets)',
             },
             resume: {
               type: 'boolean',
-              description: '是否尝试恢复槽位既有会话，缺省遵循 defaults.resume',
+              description: 'Attempt to resume the existing slot session (defaults to defaults.resume)',
             },
             resetSession: {
               type: 'boolean',
-              description: '强制开启新会话并覆盖当前槽位',
+              description: 'Force a fresh session and overwrite the current slot',
             },
           },
           required: ['role', 'workdir', 'prompt'],
@@ -201,13 +219,14 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
       {
         name: 'wrangle_list_roles',
         description:
-          '返回当前 agent-wrangler 配置路径、全部角色、工具、会话槽位与权限；可选传入 workdir 同时查看该项目已保存的槽位状态。',
+          'Return the active agent-wrangler config path, configured tools, roles, session slots, and permissions; optionally pass workdir to inspect saved slots for a project.',
         inputSchema: {
           type: 'object',
           properties: {
             workdir: {
               type: 'string',
-              description: '可选：项目目录绝对路径（须在 security.allowedRoots 内），用于查询已有槽位状态',
+              description:
+                'Optional absolute project directory path (within security.allowedRoots) to inspect saved session slots',
             },
           },
           additionalProperties: false,
@@ -216,7 +235,7 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
       {
         name: 'wrangle_check',
         description:
-          '校验 agent-wrangler 配置并对所有已配置 CLI 工具执行二进制探测，返回解析路径、Windows 垫片信息、版本号与告警。',
+          'Validate agent-wrangler config.json and probe all configured CLI binaries, returning resolved paths, Windows shim targets, versions, and warnings.',
         inputSchema: {
           type: 'object',
           properties: {},
@@ -226,17 +245,18 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
       {
         name: 'wrangle_reset_slot',
         description:
-          '经 security.allowedRoots 白名单校验后清空指定工作目录下的会话槽位，使下一次委派从新会话开始。',
+          'Validate workdir against security.allowedRoots and clear a project session slot so the next delegation starts from a fresh session.',
         inputSchema: {
           type: 'object',
           properties: {
             workdir: {
               type: 'string',
-              description: '项目目录绝对路径，必须位于 security.allowedRoots 内',
+              description: 'Absolute project directory path within security.allowedRoots',
             },
             sessionSlot: {
               type: 'string',
-              description: '要清空的会话槽位名称（如 planning、execution、second_opinion；可用 wrangle_list_roles 查看）',
+              description:
+                'Session slot name to clear (e.g. planning, execution, second_opinion; inspect with wrangle_list_roles)',
             },
           },
           required: ['workdir', 'sessionSlot'],
@@ -273,9 +293,10 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
           const resetSession = typeof args.resetSession === 'boolean' ? args.resetSession : undefined
 
           if (!role || !workdir || !prompt) {
-            return makeTextResult('Missing required arguments: role, workdir, and prompt must be non-empty strings.', {
-              isError: true,
-            })
+            return makeTextResult(
+              'Missing required arguments: role, workdir, and prompt must be non-empty strings.',
+              { isError: true },
+            )
           }
 
           const res = await executeWrangle(
@@ -357,9 +378,10 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
           const workdirArg = typeof args.workdir === 'string' ? args.workdir : ''
           const sessionSlot = typeof args.sessionSlot === 'string' ? args.sessionSlot.trim() : ''
           if (!workdirArg || !sessionSlot) {
-            return makeTextResult('Missing required arguments: workdir and sessionSlot must be non-empty strings.', {
-              isError: true,
-            })
+            return makeTextResult(
+              'Missing required arguments: workdir and sessionSlot must be non-empty strings.',
+              { isError: true },
+            )
           }
           const canonicalWorkdir = await resolveWorkdir(
             workdirArg,
@@ -426,7 +448,10 @@ function isDirectEntrypoint(): boolean {
 if (isDirectEntrypoint()) {
   const { configPath } = parseMcpCliArgs(process.argv.slice(2))
   startWranglerMcpServer({ explicitConfigPath: configPath }).catch((err) => {
-    console.error('[agent-wrangler-mcp] Fatal startup error:', err instanceof Error ? err.message : String(err))
+    console.error(
+      '[agent-wrangler-mcp] Fatal startup error:',
+      err instanceof Error ? err.message : String(err),
+    )
     process.exit(1)
   })
 }

@@ -28,10 +28,16 @@ import {
 import {
   ALL_PRESET_NAMES,
   TOOL_PRESETS,
+  applyWritePolicy,
   createStarterConfig,
+  detectInstalledPresets,
   expandPresetNames,
   getDefaultPresetsForHost,
+  normalizePresetName,
+  parseWritePolicySpec,
   type HostTarget,
+  type WritePolicy,
+  type WritePolicyMap,
 } from './presets.js'
 import { probeToolBinary, testToolRoundtrip } from './probe.js'
 import { spawnCli } from './process.js'
@@ -41,26 +47,31 @@ function printHelp(): void {
   console.log(`agent-wrangler CLI
 
 Usage:
-  agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--config <path>]
+  agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--config <path>]
+  agent-wrangler policy <tool|all> <full|safe> [--config <path>]
   agent-wrangler check [--config <path>]
   agent-wrangler test <toolName> [--config <path>]
   agent-wrangler preview [--config <path>]
   agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--config <path>]
   agent-wrangler mcp-config [--format json|toml|cli|all] [--use-global-bin] [--scope user|project|local] [--config <path>]
   agent-wrangler install-skill [--target agents|agy|claude|codex|cursor|qoder|all] [--dir <path>] [--scope user|project]
-  agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
-  agent-wrangler setup-agy [--root <dir>]... [--presets <list|all>] [--no-skill] [--print-only] [--config <path>]
+  agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
 
 Commands:
-  init           Create a validated starter config.json (default presets: antigravity,codex,claude; use --presets all for all 5)
+  init           Auto-detect installed CLIs on PATH (or use --presets) and create config.json
+  policy         Switch a built-in tool (or all built-in tools) between "full" and "safe" write policy
   check          Validate config.json and probe configured CLI binaries (--version)
   test           Run isolated create + resume memory roundtrip test for one tool
   preview        Print the exact wrangle_agent description visible to the host agent
   run            Execute a single wrangle_agent call directly from the CLI
   mcp-config     Print ready-to-use MCP config snippets (JSON, Codex TOML, CLI commands) for any host/harness
   install-skill  Install the universal agent-wrangler SKILL.md into standard or host-specific skill directories
-  setup          One-step setup for a host agent/harness: init config (if missing), register/print MCP, and install Skill
-  setup-agy      Backward-compatible alias for "agent-wrangler setup agy"
+  setup          One-step setup for a host: init config (if missing), register/print MCP, and install Skill
+
+Write Policy (--write-policy):
+  full (default)  Autonomous headless write flags (prevents non-interactive approval stalls)
+  safe            Sandboxed / accept-edits write flags
+  Per-tool spec   e.g. --write-policy safe,claude=full or --write-policy codex=safe,agy=full
 `)
 }
 
@@ -70,6 +81,7 @@ interface ParsedCliFlags {
   configPath?: string
   roots: string[]
   presets: string[]
+  writePolicy?: string
   host?: string
   target?: string
   dir?: string
@@ -90,6 +102,7 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   const roots: string[] = []
   const presets: string[] = []
   let configPath: string | undefined
+  let writePolicy: string | undefined
   let host: string | undefined
   let target: string | undefined
   let dir: string | undefined
@@ -118,6 +131,8 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       for (const item of items) {
         presets.push(item)
       }
+    } else if (arg === '--write-policy' && argv[i + 1]) {
+      writePolicy = argv[++i]
     } else if (arg === '--host' && argv[i + 1]) {
       host = argv[++i]
     } else if (arg === '--target' && argv[i + 1]) {
@@ -168,6 +183,7 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     configPath,
     roots,
     presets,
+    writePolicy,
     host,
     target,
     dir,
@@ -210,11 +226,44 @@ function getDistMcpEntryPath(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'mcp.js')
 }
 
+async function resolvePresetsForInit(
+  explicitPresets: readonly string[],
+  hostTarget?: HostTarget,
+): Promise<{
+  ok: true
+  presetNames: string[]
+  source: 'explicit' | 'detected' | 'fallback'
+} | { ok: false; error: string }> {
+  if (explicitPresets.length > 0) {
+    const presetNames = expandPresetNames(explicitPresets)
+    const unknown = presetNames.filter((p) => !(p in TOOL_PRESETS))
+    if (unknown.length > 0) {
+      return {
+        ok: false,
+        error: `Unknown preset(s): ${unknown.join(', ')}. Available: ${ALL_PRESET_NAMES.join(', ')}, all`,
+      }
+    }
+    return { ok: true, presetNames, source: 'explicit' }
+  }
+
+  const detected = await detectInstalledPresets({ excludeHost: hostTarget })
+  if (detected.length > 0) {
+    return { ok: true, presetNames: detected, source: 'detected' }
+  }
+
+  return {
+    ok: true,
+    presetNames: getDefaultPresetsForHost(hostTarget),
+    source: 'fallback',
+  }
+}
+
 async function cmdInit(opts: {
   configPath?: string
   roots: string[]
   presets: string[]
   host?: string
+  writePolicy?: string
 }): Promise<number> {
   let hostTarget: HostTarget | undefined
   if (opts.host) {
@@ -227,26 +276,118 @@ async function cmdInit(opts: {
     }
   }
 
+  let defaultPolicy: WritePolicy = 'full'
+  let writePolicies: WritePolicyMap = {}
+  if (opts.writePolicy) {
+    try {
+      const parsed = parseWritePolicySpec(opts.writePolicy)
+      defaultPolicy = parsed.defaultPolicy ?? 'full'
+      writePolicies = parsed.perTool
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err))
+      return 1
+    }
+  }
+
+  const presetRes = await resolvePresetsForInit(opts.presets, hostTarget)
+  if (!presetRes.ok) {
+    console.error(presetRes.error)
+    return 1
+  }
+
+  if (presetRes.source === 'detected') {
+    console.log(`Auto-detected installed CLI preset(s): ${presetRes.presetNames.join(', ')}`)
+  } else if (presetRes.source === 'fallback') {
+    console.log(
+      `No built-in CLIs detected on PATH; falling back to default presets: ${presetRes.presetNames.join(', ')}`,
+    )
+  }
+
   const roots = opts.roots.length > 0 ? opts.roots : [process.cwd()]
-  const presetNames =
-    opts.presets.length > 0
-      ? expandPresetNames(opts.presets)
-      : getDefaultPresetsForHost(hostTarget)
-  const unknown = presetNames.filter((p) => !TOOL_PRESETS[p])
-  if (unknown.length > 0) {
+  const raw = createStarterConfig({
+    allowedRoots: roots,
+    presetNames: presetRes.presetNames,
+    host: hostTarget,
+    writePolicy: defaultPolicy,
+    writePolicies,
+  })
+  const { configPath, warnings } = await saveConfig(raw, opts.configPath)
+  console.log(`Initialized config at: ${configPath}`)
+  console.log(
+    `Tools: ${raw.tools
+      .map((t) => `${t.name}(${writePolicies[t.name] ?? defaultPolicy})`)
+      .join(', ')}`,
+  )
+  console.log(`Roles: ${raw.roles.map((r) => `${r.name}(${r.tool}/${r.access})`).join(', ')}`)
+  console.log(`Allowed roots: ${raw.security.allowedRoots.join(', ')}`)
+  for (const w of warnings) {
+    console.warn(`Warning: ${w}`)
+  }
+  return 0
+}
+
+async function cmdPolicy(
+  rawTool: string | undefined,
+  rawPolicy: string | undefined,
+  configPath?: string,
+): Promise<number> {
+  if (!rawTool || !rawPolicy) {
+    console.error('Usage: agent-wrangler policy <tool|all> <full|safe> [--config <path>]')
+    return 1
+  }
+
+  const policy = rawPolicy.trim().toLowerCase()
+  if (policy !== 'full' && policy !== 'safe') {
+    console.error(`Invalid policy "${rawPolicy}". Expected "full" or "safe".`)
+    return 1
+  }
+
+  const loaded = await loadConfig(configPath)
+  const target = rawTool.trim().toLowerCase() === 'all' ? 'all' : normalizePresetName(rawTool)
+  const nextRaw = structuredClone(loaded.raw)
+
+  const matchedTools =
+    target === 'all'
+      ? nextRaw.tools
+      : nextRaw.tools.filter((t) => normalizePresetName(t.name) === target)
+
+  if (matchedTools.length === 0) {
     console.error(
-      `Unknown preset(s): ${unknown.join(', ')}. Available: ${ALL_PRESET_NAMES.join(', ')}, all`,
+      `Tool "${rawTool}" not found in ${loaded.configPath}. Configured: ${nextRaw.tools.map((t) => t.name).join(', ')}`,
     )
     return 1
   }
 
-  const raw = createStarterConfig({ allowedRoots: roots, presetNames, host: hostTarget })
-  const { configPath, warnings } = await saveConfig(raw, opts.configPath)
-  console.log(`Initialized config at: ${configPath}`)
-  console.log(`Tools: ${raw.tools.map((t) => t.name).join(', ')}`)
-  console.log(`Roles: ${raw.roles.map((r) => `${r.name}(${r.tool}/${r.access})`).join(', ')}`)
-  console.log(`Allowed roots: ${raw.security.allowedRoots.join(', ')}`)
-  for (const w of warnings) {
+  const updated: Array<{ name: string; before: string[]; after: string[] }> = []
+  const skippedCustom: string[] = []
+
+  for (const tool of matchedTools) {
+    const before = [...(tool.accessArgs?.write ?? [])]
+    if (applyWritePolicy(tool, policy)) {
+      updated.push({ name: tool.name, before, after: [...(tool.accessArgs?.write ?? [])] })
+    } else {
+      skippedCustom.push(tool.name)
+    }
+  }
+
+  if (updated.length === 0) {
+    console.error(
+      `No built-in preset matched (${skippedCustom.join(', ')}). Edit accessArgs.write directly in ${loaded.configPath}.`,
+    )
+    return 1
+  }
+
+  const saved = await saveConfig(nextRaw, loaded.configPath)
+  console.log(`Updated write policy to "${policy}" in ${saved.configPath}:`)
+  for (const u of updated) {
+    const prevStr = u.before.length > 0 ? u.before.join(' ') : '(none)'
+    const nextStr = u.after.length > 0 ? u.after.join(' ') : '(none)'
+    console.log(`  - ${u.name}: [${prevStr}] -> [${nextStr}]`)
+  }
+  if (skippedCustom.length > 0) {
+    console.log(`  (skipped custom tool(s) without built-in policy: ${skippedCustom.join(', ')})`)
+  }
+  for (const w of saved.warnings) {
     console.warn(`Warning: ${w}`)
   }
   return 0
@@ -291,7 +432,7 @@ async function cmdTest(toolName: string | undefined, configPath?: string): Promi
     return 1
   }
   const loaded = await loadConfig(configPath)
-  const tool = loaded.config.toolsByName[toolName]
+  const tool = loaded.config.toolsByName[toolName] ?? loaded.config.toolsByName[normalizePresetName(toolName)]
   if (!tool) {
     console.error(
       `Unknown tool "${toolName}". Configured: ${loaded.config.tools.map((t) => t.name).join(', ')}`,
@@ -354,7 +495,7 @@ async function cmdMcpConfig(opts: ParsedCliFlags): Promise<number> {
     return 1
   }
 
-  const configPath = await resolveConfigPath(opts.configPath, { forWrite: false })
+  const configPath = await resolveConfigPath(opts.configPath)
   const mcpEntryPath = getDistMcpEntryPath()
   const snippets = renderMcpConfigSnippets({
     configPath,
@@ -379,7 +520,7 @@ async function cmdMcpConfig(opts: ParsedCliFlags): Promise<number> {
     return 0
   }
 
-  console.log('# Universal MCP JSON (Cursor / Qoder IDE / Claude Desktop / .mcp.json / DSH / OpenCode / other)')
+  console.log('# Universal MCP JSON (Cursor / Qoder IDE / Claude Desktop / .mcp.json / OpenCode / other)')
   console.log(snippets.json)
   console.log('\n# Codex TOML (~/.codex/config.toml)')
   console.log(snippets.toml)
@@ -423,12 +564,17 @@ async function ensureConfigForSetup(
   opts: ParsedCliFlags,
   host: HostTarget,
 ): Promise<{ ok: true; configPath: string } | { ok: false; code: number }> {
-  let configPath = await resolveConfigPath(opts.configPath, { forWrite: false })
+  let configPath = await resolveConfigPath(opts.configPath)
   if (!(await fileExists(configPath))) {
     if (opts.printOnly) {
-      console.log(`Config not found yet (would initialize at ${configPath} with presets: ${
-        (opts.presets.length > 0 ? expandPresetNames(opts.presets) : getDefaultPresetsForHost(host)).join(', ')
-      })`)
+      const presetRes = await resolvePresetsForInit(opts.presets, host)
+      if (!presetRes.ok) {
+        console.error(presetRes.error)
+        return { ok: false, code: 1 }
+      }
+      console.log(
+        `Config not found yet (would initialize at ${configPath} with presets [${presetRes.source}]: ${presetRes.presetNames.join(', ')})`,
+      )
       return { ok: true, configPath }
     }
     const initCode = await cmdInit({
@@ -436,9 +582,10 @@ async function ensureConfigForSetup(
       roots: opts.roots,
       presets: opts.presets,
       host,
+      writePolicy: opts.writePolicy,
     })
     if (initCode !== 0) return { ok: false, code: initCode }
-    configPath = await resolveConfigPath(opts.configPath, { forWrite: false })
+    configPath = await resolveConfigPath(opts.configPath)
     return { ok: true, configPath }
   }
 
@@ -525,7 +672,9 @@ async function registerCliHostMcp(
       console.warn(
         `Note: "${spec.command}" was not found on PATH (${err instanceof Error ? err.message : String(err)}).`,
       )
-      console.log('If you use Qoder IDE without qodercli, add this to Qoder MCP settings or .mcp.json:\n')
+      console.log(
+        'If you use Qoder IDE without qodercli, add this to Qoder MCP settings or .mcp.json:\n',
+      )
       console.log(snippets.json)
       return 0
     }
@@ -539,7 +688,7 @@ async function registerCliHostMcp(
 async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Promise<number> {
   if (!rawHost) {
     console.error(
-      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--scope user|project|local] [--no-skill] [--print-only]',
+      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only]',
     )
     return 1
   }
@@ -575,14 +724,8 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
 
     console.log('\nNext steps:')
     if (host === 'agy') {
-      const pluginDir = path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        '..',
-        'antigravity-plugin',
-      )
       console.log('  1. Verify MCP registration:  agy mcp list')
-      console.log(`  2. Optional plugin bundle:   agy plugin install "${pluginDir}"`)
-      console.log('  3. Open a new Antigravity conversation to use wrangle_agent.')
+      console.log('  2. Open a new Antigravity conversation to use wrangle_agent.')
     } else if (host === 'claude') {
       console.log('  1. Verify MCP registration:  claude mcp list')
       console.log('  2. Open a new Claude Code session to use wrangle_agent.')
@@ -590,7 +733,9 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
       console.log('  1. Verify MCP registration:  codex mcp list')
       console.log('  2. Open a new Codex session to use wrangle_agent.')
     } else if (host === 'qoder') {
-      console.log('  1. Verify MCP registration in Qoder CLI (`qodercli mcp list`) or Qoder IDE MCP settings.')
+      console.log(
+        '  1. Verify MCP registration in Qoder CLI (`qodercli mcp list`) or Qoder IDE MCP settings.',
+      )
       console.log('  2. Open a new Qoder session to use wrangle_agent.')
     }
     return 0
@@ -645,6 +790,9 @@ async function main(): Promise<void> {
     case 'init':
       process.exitCode = await cmdInit(parsed)
       return
+    case 'policy':
+      process.exitCode = await cmdPolicy(parsed.positional[0], parsed.positional[1], parsed.configPath)
+      return
     case 'check':
       process.exitCode = await cmdCheck(parsed.configPath)
       return
@@ -665,9 +813,6 @@ async function main(): Promise<void> {
       return
     case 'setup':
       process.exitCode = await cmdSetup(parsed.positional[0] ?? parsed.host, parsed)
-      return
-    case 'setup-agy':
-      process.exitCode = await cmdSetup('agy', parsed)
       return
     default:
       console.error(`Unknown command: ${parsed.command}`)
