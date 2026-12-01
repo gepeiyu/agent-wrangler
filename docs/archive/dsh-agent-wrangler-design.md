@@ -1,7 +1,7 @@
 # DSH Agent Wrangler 插件设计文档
 
 > [!NOTE]
-> **架构演进说明（v0.6 / 2026-11-30）**：本仓库已完成架构精简与角色反转，演进为 **纯 Antigravity 主控 MCP Server + 原生 Plugin + CLI**（零 DSH/Cordis/React/esbuild 依赖）。由 Antigravity 原生入口负责规划、审查与调度决策，通过 `@modelcontextprotocol/sdk` 标准 stdio MCP 按需调度本机 Codex CLI / Claude Code CLI（第三方 API Key）/ Cursor CLI。最新用法与架构请以 [README.md](./README.md) 为准，本文档作为早期 DSH 插件阶段的完整设计历史档案保留（其中配置校验、目录白名单、会话槽位锁、Windows `.cmd` 垫片解析、只读 Git 变更告警等核心引擎设计均被完整继承）。
+> 最新用法与架构请以 [README.md](../../README.md)（中文见 [README.zh-CN.md](../../README.zh-CN.md)）为准，本文档作为早期 DSH 插件阶段的完整设计历史档案保留（其中配置校验、目录白名单、会话槽位锁、Windows `.cmd` 垫片解析、只读 Git 变更告警等核心引擎设计均被完整继承）。
 
 **版本**：v0.5（实现定案版，历史归档）｜**插件名**：`dsh-agent-wrangler`｜**更新日期**：2026-11-29 **状态**：已演进至 Antigravity MCP + Plugin 架构
 
