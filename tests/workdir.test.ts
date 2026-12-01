@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -11,7 +11,7 @@ let siblingEvilDir: string
 let outsideDir: string
 
 beforeAll(async () => {
-  baseDir = await mkdtemp(path.join(os.tmpdir(), 'daw-wd-test-'))
+  baseDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'daw-wd-test-')))
   allowedDir = path.join(baseDir, 'proj')
   subProjectDir = path.join(allowedDir, 'sub-app')
   siblingEvilDir = path.join(baseDir, 'proj-evil')

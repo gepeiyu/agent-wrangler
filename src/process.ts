@@ -27,6 +27,15 @@ async function isFileAccessible(filePath: string): Promise<boolean> {
   }
 }
 
+async function isFilePresent(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, fsConstants.F_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Safely parse standard npm/pnpm/yarn Windows `.cmd` shim wrappers into either:
  * - a direct native `.exe` (`{ file: exePath, prefixArgs: [] }`), or
@@ -44,6 +53,8 @@ export async function parseWindowsCmdShim(
   }
 
   const cmdDir = path.dirname(cmdPath)
+  const resolveShimTarget = (rawRelative: string): string =>
+    path.resolve(cmdDir, ...rawRelative.split(/[\\/]+/).filter(Boolean))
 
   // 1. Direct native .exe wrapper, e.g. `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*`
   const exePatterns = [
@@ -53,8 +64,8 @@ export async function parseWindowsCmdShim(
   for (const re of exePatterns) {
     const match = re.exec(content)
     if (match?.[1]) {
-      const candidate = path.resolve(cmdDir, match[1])
-      if (await isFileAccessible(candidate)) {
+      const candidate = resolveShimTarget(match[1])
+      if (await isFilePresent(candidate)) {
         return { file: candidate, prefixArgs: [] }
       }
     }
@@ -69,10 +80,10 @@ export async function parseWindowsCmdShim(
   for (const re of jsPatterns) {
     const match = re.exec(content)
     if (match?.[1]) {
-      const candidate = path.resolve(cmdDir, match[1])
-      if (await isFileAccessible(candidate)) {
+      const candidate = resolveShimTarget(match[1])
+      if (await isFilePresent(candidate)) {
         const localNode = path.join(cmdDir, 'node.exe')
-        const nodeExe = (await isFileAccessible(localNode)) ? localNode : process.execPath
+        const nodeExe = (await isFilePresent(localNode)) ? localNode : process.execPath
         return { file: nodeExe, prefixArgs: [candidate], viaNodeScript: candidate }
       }
     }

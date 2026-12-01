@@ -2,7 +2,8 @@ import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 
 export function normalizePathForCompare(p: string, platform: NodeJS.Platform = process.platform): string {
-  const resolved = path.resolve(p)
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  const resolved = pathImpl.resolve(p)
   return platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
@@ -11,10 +12,11 @@ export function isPathWithinRoot(
   rootPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
   const normTarget = normalizePathForCompare(targetPath, platform)
   const normRoot = normalizePathForCompare(rootPath, platform)
   if (normTarget === normRoot) return true
-  const rootWithSep = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep
+  const rootWithSep = normRoot.endsWith(pathImpl.sep) ? normRoot : normRoot + pathImpl.sep
   return normTarget.startsWith(rootWithSep)
 }
 
