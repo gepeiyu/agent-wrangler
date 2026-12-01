@@ -1,7 +1,7 @@
 {
   "name": "agent-wrangler",
-  "version": "0.2.0",
-  "description": "Antigravity MCP Server, native Plugin, and CLI for orchestrating local headless coding CLI agents (Codex, Claude Code, Cursor) by role with session continuity and directory access control.",
+  "version": "0.3.0",
+  "description": "Universal MCP Server, Agent Skill, and CLI for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, or custom CLIs) from any MCP-compatible agent or harness.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -33,6 +33,7 @@
   },
   "files": [
     "dist",
+    "skills",
     "antigravity-plugin",
     "config.schema.json",
     "README.md"

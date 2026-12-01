@@ -25,7 +25,7 @@ import { resolveWorkdir } from './workdir.js'
 import { executeWrangle } from './wrangler.js'
 
 const SERVER_NAME = 'agent-wrangler'
-const SERVER_VERSION = '0.2.0'
+const SERVER_VERSION = '0.3.0'
 
 interface ConfigCache {
   configPath: string | null
@@ -43,7 +43,7 @@ function formatConfigGuidance(configPath: string, error: Error): string {
   ]
   if (error instanceof ConfigNotFoundError) {
     lines.push(
-      'Run `agent-wrangler init --presets codex,claude --root <your-projects-dir>` to create a config file, or set AGENT_WRANGLER_CONFIG.',
+      'Run `agent-wrangler init --root <your-projects-dir>` (optional `--presets antigravity,codex,claude,cursor,qoder`) to create a config file, or set AGENT_WRANGLER_CONFIG.',
     )
   } else if (error instanceof ConfigValidationError) {
     lines.push('Fix the validation errors above and save config.json (changes reload automatically).')
@@ -236,7 +236,7 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
             },
             sessionSlot: {
               type: 'string',
-              description: '要清空的会话槽位名称（如 execution、claude_exec、second_opinion）',
+              description: '要清空的会话槽位名称（如 planning、execution、second_opinion；可用 wrangle_list_roles 查看）',
             },
           },
           required: ['workdir', 'sessionSlot'],

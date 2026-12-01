@@ -1,7 +1,7 @@
 {
   "name": "agent-wrangler",
-  "version": "0.2.0",
-  "description": "Orchestrate local headless coding CLI agents (Codex, Claude Code, Cursor) from Antigravity via MCP with session continuity and directory access control.",
+  "version": "0.3.0",
+  "description": "Universal MCP Server & Agent Skill bundle for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, or custom CLIs) with session continuity and directory access control.",
   "repository": {
     "type": "git",
     "url": "https://github.com/gepeiyu/agent-wrangler"

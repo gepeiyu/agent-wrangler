@@ -22,7 +22,46 @@ export { probeAllBinaries, probeToolBinary, testToolRoundtrip } from './probe.js
 
 export { buildWrangleDescription, formatHeader, lintDescriptions } from './description.js'
 
-export { clonePreset, createStarterConfig, DEFAULT_ROLES, TOOL_PRESETS } from './presets.js'
+export {
+  ALL_PRESET_NAMES,
+  clonePreset,
+  createStarterConfig,
+  DEFAULT_ROLES,
+  expandPresetNames,
+  getDefaultPresetsForHost,
+  normalizePresetName,
+  TOOL_PRESETS,
+  type HostTarget,
+} from './presets.js'
+
+export {
+  buildMcpRegisterCommand,
+  buildMcpServerEntry,
+  formatShellArg,
+  formatShellCommand,
+  getBundledSkillFilePath,
+  hostToSkillTarget,
+  installSkillFiles,
+  MCP_SERVER_NAME,
+  normalizeHostTarget,
+  normalizeSkillTarget,
+  renderMcpConfigSnippets,
+  resolveCursorMcpConfigPath,
+  resolveSkillInstallDirs,
+  SKILL_NAME,
+  upsertMcpJsonFile,
+  type CliMcpHost,
+  type InstallScope,
+  type McpConfigSnippets,
+  type McpRegisterCommandSpec,
+  type McpRegisterScope,
+  type McpServerEntry,
+  type McpSnippetOptions,
+  type SkillInstallPathOptions,
+  type SkillInstallResult,
+  type SkillTarget,
+  type UpsertMcpJsonResult,
+} from './integrations.js'
 
 export {
   canonicalizeExistingDir,

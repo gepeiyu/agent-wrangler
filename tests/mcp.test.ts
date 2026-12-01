@@ -162,7 +162,7 @@ afterAll(async () => {
   await rm(tmpRoot, { recursive: true, force: true })
 })
 
-describe('Antigravity stdio MCP Server (dist/mcp.js)', () => {
+describe('Universal stdio MCP Server (dist/mcp.js)', () => {
   it('exposes 4 tools, matches buildWrangleDescription byte-for-byte, handles execution->rework reuse, list/check/reset, and hot reload', async () => {
     const cfgPath = path.join(tmpRoot, 'config.json')
     const rawCfg = makeMockConfig([workProject])
