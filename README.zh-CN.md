@@ -179,7 +179,7 @@ npm test
 npm run validate:plugin
 ```
 
-更多说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)、[CHANGELOG.md](./CHANGELOG.md) 以及早期 DSH 阶段设计归档 [`docs/archive/dsh-agent-wrangler-design.md`](./docs/archive/dsh-agent-wrangler-design.md)。
+更多说明见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 

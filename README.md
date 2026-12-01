@@ -189,7 +189,7 @@ npm test                  # Run full Vitest unit, workflow, preset & MCP integra
 npm run validate:plugin   # Validate optional antigravity-plugin bundle (requires agy CLI)
 ```
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md), [CHANGELOG.md](./CHANGELOG.md), and the historical early DSH design archive in [`docs/archive/dsh-agent-wrangler-design.md`](./docs/archive/dsh-agent-wrangler-design.md).
+See [CONTRIBUTING.md](./CONTRIBUTING.md) and [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 
