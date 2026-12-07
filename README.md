@@ -200,7 +200,7 @@ npm run build             # Compile to dist/
 npm test                  # Run full Vitest unit, workflow, preset & MCP integration suite
 ```
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [CHANGELOG.md](./CHANGELOG.md).
+See [ROADMAP.md](./ROADMAP.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

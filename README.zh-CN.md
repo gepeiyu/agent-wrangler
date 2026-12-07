@@ -189,7 +189,7 @@ npm run build
 npm test
 ```
 
-更多说明见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+更多说明见 [ROADMAP.md](./ROADMAP.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 
