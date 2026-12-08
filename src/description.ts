@@ -1,3 +1,6 @@
+import path from 'node:path'
+import { REPORTS_DIR_NAME } from './reports.js'
+import { STATE_DIR_NAME } from './session-store.js'
 import type {
   DescriptionLintHint,
   RawWranglerConfig,
@@ -18,7 +21,7 @@ export function buildWrangleDescription(config: Pick<WranglerConfig, 'tools' | '
     .join(NL)
 
   return [
-    'Delegate planning, code implementation, review, targeted rework, or cross-model verification on demand to configured local headless CLI agents (such as Antigravity, Codex, Claude Code, Cursor, Qoder, or custom CLIs).',
+    'Delegate planning, code implementation, review, targeted rework, or cross-model verification on demand to configured local headless CLI agents (such as Antigravity, Codex, Claude Code, Cursor, Qoder, Gemini CLI, or custom CLIs).',
     '',
     'Decision rules before calling:',
     '1. Handle trivial edits (config tweaks, obvious single-line fixes, conceptual Q&A) directly in the host agent — do not over-delegate.',
@@ -98,7 +101,44 @@ export function lintDescriptions(
   return hints
 }
 
+function formatReportTokenValue(reportPath: string): string {
+  const normalized = reportPath.replace(/\\/g, '/')
+  const marker = `/${STATE_DIR_NAME}/${REPORTS_DIR_NAME}/`
+  const idx = normalized.lastIndexOf(marker)
+  if (idx >= 0) {
+    return normalized.slice(idx + 1)
+  }
+  return path.basename(reportPath)
+}
+
 export function formatHeader(v: WrangleOutput): string {
   const sid = v.sessionId || '(none)'
-  return `[wrangle role=${v.role} tool=${v.tool} access=${v.access} slot=${v.sessionSlot} session=${sid} reused=${v.reusedSession} fallback=${v.resumeFallback} truncated=${v.truncated} durationMs=${v.durationMs}]`
+  const tokens = [
+    `role=${v.role}`,
+    `tool=${v.tool}`,
+    `access=${v.access}`,
+    `slot=${v.sessionSlot}`,
+    `session=${sid}`,
+    `reused=${v.reusedSession}`,
+    `fallback=${v.resumeFallback}`,
+    `truncated=${v.truncated}`,
+    `durationMs=${v.durationMs}`,
+  ]
+  const ver = v.verification
+  if (ver) {
+    if (ver.isolation === 'worktree') {
+      if (ver.worktreeName) tokens.push(`worktree=${ver.worktreeName}`)
+      if (ver.branch) tokens.push(`branch=${ver.branch}`)
+      tokens.push(`changed=${ver.changedFilesCount}`)
+      if (ver.commitsAhead && ver.commitsAhead > 0) {
+        tokens.push(`commits=${ver.commitsAhead}`)
+      }
+    } else if (ver.isolation === 'none' && v.access === 'write' && ver.isGitRepo) {
+      tokens.push(`changed=${ver.changedFilesCount}`)
+    }
+  }
+  if (v.reportPath) {
+    tokens.push(`report=${formatReportTokenValue(v.reportPath)}`)
+  }
+  return `[wrangle ${tokens.join(' ')}]`
 }

@@ -3,6 +3,9 @@ import { access } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  bootstrapProject,
+} from './bootstrap.js'
+import {
   ConfigNotFoundError,
   ConfigValidationError,
   loadConfig,
@@ -13,13 +16,18 @@ import { buildWrangleDescription, formatHeader, lintDescriptions } from './descr
 import {
   buildMcpRegisterCommand,
   buildMcpServerEntry,
+  buildOpenCodeMcpEntry,
   hostToSkillTarget,
   installSkillFiles,
   normalizeHostTarget,
   normalizeSkillTarget,
   renderMcpConfigSnippets,
+  renderOpenCodeConfigJson,
   resolveCursorMcpConfigPath,
+  resolveGeminiMcpConfigPath,
+  resolveOpenCodeMcpConfigPath,
   upsertMcpJsonFile,
+  upsertOpenCodeConfigFile,
   type CliMcpHost,
   type InstallScope,
   type McpRegisterScope,
@@ -39,8 +47,21 @@ import {
   type WritePolicy,
   type WritePolicyMap,
 } from './presets.js'
+import { cancelJob, runDetachedJob, startJob, waitForJob } from './job-runner.js'
+import {
+  getJobRecord,
+  isActiveJobStatus,
+  isTerminalJobStatus,
+  listJobs,
+  pruneJobs,
+  summarizeJobMetrics,
+  type JobStatusFilter,
+} from './job-store.js'
 import { probeToolBinary, testToolRoundtrip } from './probe.js'
 import { spawnCli } from './process.js'
+import type { IsolationMode, JobRecord, WrangleOutput } from './types.js'
+import { resolveWorkdir } from './workdir.js'
+import { cleanupWorktree, diffWorktree, listWorktrees } from './worktree.js'
 import { executeWrangle } from './wrangler.js'
 
 function printHelp(): void {
@@ -48,22 +69,33 @@ function printHelp(): void {
 
 Usage:
   agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--config <path>]
+  agent-wrangler init --project [--workdir <dir>] [--force]
   agent-wrangler policy <tool|all> <full|safe> [--config <path>]
   agent-wrangler check [--config <path>]
   agent-wrangler test <toolName> [--config <path>]
   agent-wrangler preview [--config <path>]
-  agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--config <path>]
-  agent-wrangler mcp-config [--format json|toml|cli|all] [--use-global-bin] [--scope user|project|local] [--config <path>]
-  agent-wrangler install-skill [--target agents|agy|claude|codex|cursor|qoder|all] [--dir <path>] [--scope user|project]
-  agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
+  agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--isolation none|worktree] [--worktree <name>] [--base-ref <ref>] [--no-keep-worktree] [--async] [--config <path>]
+  agent-wrangler jobs list --workdir <dir> [--active|--terminal] [--config <path>]
+  agent-wrangler jobs show <jobId> --workdir <dir> [--config <path>]
+  agent-wrangler jobs wait <jobId> --workdir <dir> [--timeout-ms <n>] [--config <path>]
+  agent-wrangler jobs cancel <jobId> --workdir <dir> [--config <path>]
+  agent-wrangler jobs prune --workdir <dir> [--older-than <hours>] [--all-terminal] [--config <path>]
+  agent-wrangler worktree list --workdir <dir> [--config <path>]
+  agent-wrangler worktree diff <name> --workdir <dir> [--max-chars <n>] [--config <path>]
+  agent-wrangler worktree cleanup <name> --workdir <dir> [--force] [--keep-branch] [--config <path>]
+  agent-wrangler mcp-config [--format json|toml|opencode|cli|all] [--use-global-bin] [--scope user|project|local] [--config <path>]
+  agent-wrangler install-skill [--target agents|agy|claude|codex|cursor|qoder|gemini|opencode|all] [--dir <path>] [--scope user|project]
+  agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
 
 Commands:
-  init           Auto-detect installed CLIs on PATH (or use --presets) and create config.json
+  init           Auto-detect installed CLIs to create config.json, or scaffold project files with --project
   policy         Switch a built-in tool (or all built-in tools) between "full" and "safe" write policy
   check          Validate config.json and probe configured CLI binaries (--version)
   test           Run isolated create + resume memory roundtrip test for one tool
   preview        Print the exact wrangle_agent description visible to the host agent
-  run            Execute a single wrangle_agent call directly from the CLI
+  run            Execute a single wrangle_agent call directly from the CLI (or start an async job with --async)
+  jobs           List, inspect, wait for, cancel, or prune daemonless async jobs under .agent-wrangler/jobs/
+  worktree       List, inspect diffs, or clean up managed git worktrees under .agent-wrangler/worktrees/
   mcp-config     Print ready-to-use MCP config snippets (JSON, Codex TOML, CLI commands) for any host/harness
   install-skill  Install the universal agent-wrangler SKILL.md into standard or host-specific skill directories
   setup          One-step setup for a host: init config (if missing), register/print MCP, and install Skill
@@ -90,17 +122,36 @@ interface ParsedCliFlags {
   role?: string
   workdir?: string
   prompt?: string
+  isolation?: string
+  worktree?: string
+  baseRef?: string
+  maxChars?: string
+  jobId?: string
+  timeoutMs?: string
+  olderThan?: string
+  asyncRun: boolean
+  activeOnly: boolean
+  terminalOnly: boolean
+  allTerminal: boolean
   noResume: boolean
   reset: boolean
+  noKeepWorktree: boolean
+  force: boolean
+  project: boolean
+  keepBranch: boolean
   noSkill: boolean
   printOnly: boolean
   useGlobalBin: boolean
+  unknownFlags: string[]
+  missingValueFlags: string[]
 }
 
 function parseFlags(argv: string[]): ParsedCliFlags {
   const positional: string[] = []
   const roots: string[] = []
   const presets: string[] = []
+  const unknownFlags: string[] = []
+  const missingValueFlags: string[] = []
   let configPath: string | undefined
   let writePolicy: string | undefined
   let host: string | undefined
@@ -111,48 +162,116 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   let role: string | undefined
   let workdir: string | undefined
   let prompt: string | undefined
+  let isolation: string | undefined
+  let worktree: string | undefined
+  let baseRef: string | undefined
+  let maxChars: string | undefined
+  let jobId: string | undefined
+  let timeoutMs: string | undefined
+  let olderThan: string | undefined
+  let asyncRun = false
+  let activeOnly = false
+  let terminalOnly = false
+  let allTerminal = false
   let noResume = false
   let reset = false
+  let noKeepWorktree = false
+  let force = false
+  let project = false
+  let keepBranch = false
   let noSkill = false
   let printOnly = false
   let useGlobalBin = false
 
+  let endOfOptions = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
-    if (arg === '--config' && argv[i + 1]) {
-      configPath = argv[++i]
-    } else if (arg === '--root' && argv[i + 1]) {
-      roots.push(path.resolve(argv[++i]!))
-    } else if (arg === '--presets' && argv[i + 1]) {
-      const items = argv[++i]!
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-      for (const item of items) {
-        presets.push(item)
+    if (endOfOptions) {
+      positional.push(arg)
+      continue
+    }
+    if (arg === '--') {
+      endOfOptions = true
+      continue
+    }
+
+    const consumeValue = (flagName: string): string | undefined => {
+      if (i + 1 >= argv.length) {
+        missingValueFlags.push(flagName)
+        return undefined
       }
-    } else if (arg === '--write-policy' && argv[i + 1]) {
-      writePolicy = argv[++i]
-    } else if (arg === '--host' && argv[i + 1]) {
-      host = argv[++i]
-    } else if (arg === '--target' && argv[i + 1]) {
-      target = argv[++i]
-    } else if (arg === '--dir' && argv[i + 1]) {
-      dir = argv[++i]
-    } else if (arg === '--format' && argv[i + 1]) {
-      format = argv[++i]
-    } else if (arg === '--scope' && argv[i + 1]) {
-      scope = argv[++i]
-    } else if (arg === '--role' && argv[i + 1]) {
-      role = argv[++i]
-    } else if (arg === '--workdir' && argv[i + 1]) {
-      workdir = path.resolve(argv[++i]!)
-    } else if (arg === '--prompt' && argv[i + 1]) {
-      prompt = argv[++i]
+      return argv[++i]
+    }
+
+    if (arg === '--config') {
+      configPath = consumeValue(arg)
+    } else if (arg === '--root') {
+      const val = consumeValue(arg)
+      if (val !== undefined) roots.push(path.resolve(val))
+    } else if (arg === '--presets') {
+      const val = consumeValue(arg)
+      if (val !== undefined) {
+        const items = val
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        for (const item of items) {
+          presets.push(item)
+        }
+      }
+    } else if (arg === '--write-policy') {
+      writePolicy = consumeValue(arg)
+    } else if (arg === '--host') {
+      host = consumeValue(arg)
+    } else if (arg === '--target') {
+      target = consumeValue(arg)
+    } else if (arg === '--dir') {
+      dir = consumeValue(arg)
+    } else if (arg === '--format') {
+      format = consumeValue(arg)
+    } else if (arg === '--scope') {
+      scope = consumeValue(arg)
+    } else if (arg === '--role') {
+      role = consumeValue(arg)
+    } else if (arg === '--workdir') {
+      const val = consumeValue(arg)
+      if (val !== undefined) workdir = path.resolve(val)
+    } else if (arg === '--prompt') {
+      prompt = consumeValue(arg)
+    } else if (arg === '--isolation') {
+      isolation = consumeValue(arg)
+    } else if (arg === '--worktree') {
+      worktree = consumeValue(arg)
+    } else if (arg === '--base-ref') {
+      baseRef = consumeValue(arg)
+    } else if (arg === '--max-chars') {
+      maxChars = consumeValue(arg)
+    } else if (arg === '--job-id') {
+      jobId = consumeValue(arg)
+    } else if (arg === '--timeout-ms') {
+      timeoutMs = consumeValue(arg)
+    } else if (arg === '--older-than') {
+      olderThan = consumeValue(arg)
+    } else if (arg === '--async') {
+      asyncRun = true
+    } else if (arg === '--active') {
+      activeOnly = true
+    } else if (arg === '--terminal') {
+      terminalOnly = true
+    } else if (arg === '--all-terminal') {
+      allTerminal = true
     } else if (arg === '--no-resume') {
       noResume = true
     } else if (arg === '--reset') {
       reset = true
+    } else if (arg === '--no-keep-worktree') {
+      noKeepWorktree = true
+    } else if (arg === '--force') {
+      force = true
+    } else if (arg === '--project') {
+      project = true
+    } else if (arg === '--keep-branch') {
+      keepBranch = true
     } else if (arg === '--no-skill') {
       noSkill = true
     } else if (arg === '--print-only') {
@@ -165,12 +284,24 @@ function parseFlags(argv: string[]): ParsedCliFlags {
         positional: [],
         roots: [],
         presets: [],
+        asyncRun: false,
+        activeOnly: false,
+        terminalOnly: false,
+        allTerminal: false,
         noResume: false,
         reset: false,
+        noKeepWorktree: false,
+        force: false,
+        project: false,
+        keepBranch: false,
         noSkill: false,
         printOnly: false,
         useGlobalBin: false,
+        unknownFlags: [],
+        missingValueFlags: [],
       }
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      unknownFlags.push(arg)
     } else {
       positional.push(arg)
     }
@@ -192,11 +323,28 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     role,
     workdir,
     prompt,
+    isolation,
+    worktree,
+    baseRef,
+    maxChars,
+    jobId,
+    timeoutMs,
+    olderThan,
+    asyncRun,
+    activeOnly,
+    terminalOnly,
+    allTerminal,
     noResume,
     reset,
+    noKeepWorktree,
+    force,
+    project,
+    keepBranch,
     noSkill,
     printOnly,
     useGlobalBin,
+    unknownFlags,
+    missingValueFlags,
   }
 }
 
@@ -258,19 +406,39 @@ async function resolvePresetsForInit(
   }
 }
 
+async function cmdInitProject(opts: { workdir?: string; force: boolean }): Promise<number> {
+  const res = await bootstrapProject({
+    workdir: opts.workdir,
+    force: opts.force,
+  })
+  console.log(`Bootstrapped Agent Wrangler project files in: ${res.targetDir}`)
+  console.log(`  [${res.stateDir.action}] ${res.stateDir.path}`)
+  console.log(`  [${res.wranglerMd.action}] ${res.wranglerMd.path}`)
+  console.log(`  [${res.gitignore.action}] ${res.gitignore.path}`)
+  console.log('\nNote: Global config (~/.agent-wrangler/config.json) was not modified.')
+  return 0
+}
+
 async function cmdInit(opts: {
   configPath?: string
   roots: string[]
   presets: string[]
   host?: string
   writePolicy?: string
+  project?: boolean
+  workdir?: string
+  force?: boolean
 }): Promise<number> {
+  if (opts.project) {
+    return cmdInitProject({ workdir: opts.workdir, force: Boolean(opts.force) })
+  }
+
   let hostTarget: HostTarget | undefined
   if (opts.host) {
     hostTarget = normalizeHostTarget(opts.host)
     if (!hostTarget) {
       console.error(
-        `Unknown host "${opts.host}". Supported: agy, claude, codex, cursor, qoder, generic`,
+        `Unknown host "${opts.host}". Supported: agy, claude, codex, cursor, qoder, gemini, generic`,
       )
       return 1
     }
@@ -466,19 +634,307 @@ async function cmdPreview(configPath?: string): Promise<number> {
 async function cmdRun(opts: ParsedCliFlags): Promise<number> {
   if (!opts.role || !opts.workdir || !opts.prompt) {
     console.error(
-      'Usage: agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--config <path>]',
+      'Usage: agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--isolation none|worktree] [--worktree <name>] [--base-ref <ref>] [--no-keep-worktree] [--async] [--config <path>]',
     )
     return 1
   }
+  let isolation: IsolationMode | undefined
+  if (opts.isolation !== undefined) {
+    if (opts.isolation !== 'none' && opts.isolation !== 'worktree') {
+      console.error(`Invalid --isolation "${opts.isolation}". Expected "none" or "worktree".`)
+      return 1
+    }
+    isolation = opts.isolation
+  }
   const loaded = await loadConfig(opts.configPath)
+
+  if (opts.asyncRun) {
+    const started = await startJob(
+      loaded.config,
+      {
+        role: opts.role,
+        workdir: opts.workdir,
+        prompt: opts.prompt,
+        resume: opts.noResume ? false : undefined,
+        resetSession: opts.reset ? true : undefined,
+        isolation,
+        worktreeName: opts.worktree,
+        baseRef: opts.baseRef,
+        keepWorktree: opts.noKeepWorktree ? false : undefined,
+      },
+      { configPath: loaded.configPath },
+    )
+    console.log(`jobId=${started.jobId}`)
+    console.log(`status=${started.status}`)
+    if (started.worktreeName) {
+      console.log(`worktree=${started.worktreeName}`)
+    }
+    if (started.branch) {
+      console.log(`branch=${started.branch}`)
+    }
+    console.log(`logPath=${started.logPath}`)
+    return 0
+  }
+
   const res = await executeWrangle(loaded.config, {
     role: opts.role,
     workdir: opts.workdir,
     prompt: opts.prompt,
     resume: opts.noResume ? false : undefined,
     resetSession: opts.reset ? true : undefined,
+    isolation,
+    worktreeName: opts.worktree,
+    baseRef: opts.baseRef,
+    keepWorktree: opts.noKeepWorktree ? false : undefined,
   })
   console.log(`${formatHeader(res)}\n\n${res.output}`)
+  return 0
+}
+
+function formatCliJobHeader(job: JobRecord): string {
+  const outputLike: WrangleOutput = {
+    output: job.summary ?? '',
+    tool: job.tool,
+    role: job.role,
+    access: job.access,
+    sessionSlot: job.sessionSlot,
+    sessionId: job.sessionId ?? '',
+    reusedSession: job.reusedSession ?? false,
+    resumeFallback: job.resumeFallback ?? false,
+    truncated: job.truncated ?? false,
+    durationMs: job.durationMs ?? 0,
+    ...(job.verification ? { verification: job.verification } : {}),
+    ...(job.reportPath ? { reportPath: job.reportPath } : {}),
+  }
+  return formatHeader(outputLike).replace(/^\[wrangle /, `[wrangle jobId=${job.jobId} `)
+}
+
+async function cmdJobs(opts: ParsedCliFlags): Promise<number> {
+  const action = opts.positional[0]
+  const jobIdArg = opts.positional[1]
+
+  if (!action || !['list', 'show', 'wait', 'cancel', 'prune'].includes(action) || !opts.workdir) {
+    console.error(
+      'Usage:\n' +
+        '  agent-wrangler jobs list --workdir <dir> [--active|--terminal] [--config <path>]\n' +
+        '  agent-wrangler jobs show <jobId> --workdir <dir> [--config <path>]\n' +
+        '  agent-wrangler jobs wait <jobId> --workdir <dir> [--timeout-ms <n>] [--config <path>]\n' +
+        '  agent-wrangler jobs cancel <jobId> --workdir <dir> [--config <path>]\n' +
+        '  agent-wrangler jobs prune --workdir <dir> [--older-than <hours>] [--all-terminal] [--config <path>]',
+    )
+    return 1
+  }
+
+  const loaded = await loadConfig(opts.configPath)
+  const allowedRoots = loaded.config.security.canonicalAllowedRoots
+  const canonicalWorkdir = await resolveWorkdir(opts.workdir, allowedRoots)
+
+  if (action === 'list') {
+    if (opts.activeOnly && opts.terminalOnly) {
+      console.error('Cannot combine --active and --terminal.')
+      return 1
+    }
+    const statusFilter: JobStatusFilter = opts.activeOnly
+      ? 'active'
+      : opts.terminalOnly
+        ? 'terminal'
+        : 'all'
+    const { jobs } = await listJobs(canonicalWorkdir, allowedRoots, {
+      statusFilter,
+      reconcile: true,
+    })
+    if (jobs.length === 0) {
+      console.log('No jobs found.')
+      return 0
+    }
+    for (const job of jobs) {
+      const wt = job.worktreeName ? `  worktree=${job.worktreeName}` : ''
+      const dur = typeof job.durationMs === 'number' ? `  durationMs=${job.durationMs}` : ''
+      const chg = typeof job.changedFilesCount === 'number' ? `  changed=${job.changedFilesCount}` : ''
+      console.log(
+        `${job.jobId}  status=${job.status}  role=${job.role}  tool=${job.tool}  slot=${job.sessionSlot}${wt}${chg}${dur}`,
+      )
+    }
+    const metrics = summarizeJobMetrics(jobs)
+    const medianStr = metrics.medianDurationMs !== null ? `${metrics.medianDurationMs}` : 'n/a'
+    console.log(
+      `Summary: total=${metrics.total} active=${metrics.active} succeeded=${metrics.succeeded} failed=${metrics.failed} timedOut=${metrics.timedOut} cancelled=${metrics.cancelled} medianDurationMs=${medianStr} totalDurationMs=${metrics.totalDurationMs}`,
+    )
+    return 0
+  }
+
+  if (action === 'prune') {
+    let olderThanHours = loaded.config.defaults.jobRetentionHours
+    if (opts.olderThan !== undefined) {
+      const parsedHours = Number(opts.olderThan)
+      if (!Number.isFinite(parsedHours) || parsedHours < 0) {
+        console.error(`Invalid --older-than "${opts.olderThan}". Expected a non-negative number of hours.`)
+        return 1
+      }
+      olderThanHours = parsedHours
+    }
+    const res = await pruneJobs(canonicalWorkdir, allowedRoots, {
+      olderThanHours,
+      allTerminal: opts.allTerminal,
+    })
+    console.log(
+      `Pruned ${res.pruned.length} job(s) (kept=${res.kept}, skippedActive=${res.skippedActive}).`,
+    )
+    return 0
+  }
+
+  if (!jobIdArg) {
+    console.error(`Usage: agent-wrangler jobs ${action} <jobId> --workdir <dir> [--config <path>]`)
+    return 1
+  }
+
+  if (action === 'show') {
+    const { job } = await getJobRecord(canonicalWorkdir, allowedRoots, jobIdArg, { reconcile: true })
+    if (!job) {
+      console.error(`Job "${jobIdArg}" not found.`)
+      return 1
+    }
+    console.log(JSON.stringify(job, null, 2))
+    return 0
+  }
+
+  if (action === 'cancel') {
+    const res = await cancelJob(canonicalWorkdir, allowedRoots, jobIdArg)
+    console.log(
+      `Job "${res.job.jobId}" status=${res.job.status} (alreadyTerminal=${res.alreadyTerminal})`,
+    )
+    return 0
+  }
+
+  // wait
+  let waitTimeoutMs = loaded.config.defaults.timeoutMs
+  if (opts.timeoutMs !== undefined) {
+    const parsedMs = Number(opts.timeoutMs)
+    if (!Number.isInteger(parsedMs) || parsedMs <= 0) {
+      console.error(`Invalid --timeout-ms "${opts.timeoutMs}". Expected a positive integer.`)
+      return 1
+    }
+    waitTimeoutMs = parsedMs
+  }
+  const job = await waitForJob(canonicalWorkdir, allowedRoots, jobIdArg, {
+    timeoutMs: waitTimeoutMs,
+  })
+  if (!job) {
+    console.error(`Job "${jobIdArg}" not found.`)
+    return 1
+  }
+  if (!isTerminalJobStatus(job.status)) {
+    console.error(
+      `Timed out waiting for job "${job.jobId}" after ${waitTimeoutMs}ms (current status: ${job.status}).`,
+    )
+    return 1
+  }
+  if (job.status === 'succeeded') {
+    console.log(`${formatCliJobHeader(job)}\n\n${job.summary ?? ''}`)
+    return 0
+  }
+  console.error(`Job "${job.jobId}" ended with status=${job.status}: ${job.error ?? '(no error message)'}`)
+  console.error(`Log: ${job.logPath}`)
+  return 1
+}
+
+async function cmdJobRunnerInternal(opts: ParsedCliFlags): Promise<number> {
+  if (!opts.workdir || !opts.jobId || !opts.configPath) {
+    console.error(
+      'Internal error: __job-runner requires --workdir <dir> --job-id <id> --config <path>',
+    )
+    return 1
+  }
+  await runDetachedJob({
+    configPath: opts.configPath,
+    workdir: opts.workdir,
+    jobId: opts.jobId,
+  })
+  return 0
+}
+
+async function cmdWorktree(opts: ParsedCliFlags): Promise<number> {
+  const action = opts.positional[0]
+  const name = opts.positional[1]
+
+  if (!action || !['list', 'diff', 'cleanup'].includes(action) || !opts.workdir) {
+    console.error(
+      'Usage:\n' +
+        '  agent-wrangler worktree list --workdir <dir> [--config <path>]\n' +
+        '  agent-wrangler worktree diff <name> --workdir <dir> [--max-chars <n>] [--config <path>]\n' +
+        '  agent-wrangler worktree cleanup <name> --workdir <dir> [--force] [--keep-branch] [--config <path>]',
+    )
+    return 1
+  }
+
+  const loaded = await loadConfig(opts.configPath)
+  const allowedRoots = loaded.config.security.canonicalAllowedRoots
+
+  if (action === 'list') {
+    const items = await listWorktrees(opts.workdir, allowedRoots)
+    if (items.length === 0) {
+      console.log('No managed worktrees found.')
+      return 0
+    }
+    for (const item of items) {
+      const dirtyLabel = item.dirty ? 'dirty' : 'clean'
+      console.log(
+        `${item.name}  branch=${item.branch}  base=${item.baseRef}  commitsAhead=${item.commitsAhead}  changed=${item.changedFilesCount}  untracked=${item.untrackedFilesCount}  status=${dirtyLabel}  path=${item.path}`,
+      )
+    }
+    return 0
+  }
+
+  if (action === 'diff') {
+    if (!name) {
+      console.error(
+        'Usage: agent-wrangler worktree diff <name> --workdir <dir> [--max-chars <n>] [--config <path>]',
+      )
+      return 1
+    }
+    let maxDiffChars: number | undefined
+    if (opts.maxChars !== undefined) {
+      const parsedNum = Number(opts.maxChars)
+      if (!Number.isInteger(parsedNum) || parsedNum < 200) {
+        console.error(`Invalid --max-chars "${opts.maxChars}". Expected an integer >= 200.`)
+        return 1
+      }
+      maxDiffChars = parsedNum
+    }
+    const diff = await diffWorktree(opts.workdir, allowedRoots, name, { maxDiffChars })
+    console.log(
+      `[worktree name=${diff.name} branch=${diff.branch} base=${diff.baseRef} commitsAhead=${diff.commitsAhead} changed=${diff.changedFilesCount} untracked=${diff.untrackedFilesCount} truncated=${diff.truncated}]`,
+    )
+    console.log(`Path: ${diff.path}`)
+    if (diff.statusLines.length > 0) {
+      console.log('\n--- Status ---')
+      console.log(diff.statusLines.join('\n'))
+    }
+    if (diff.diffStat) {
+      console.log('\n--- Diff Stat ---')
+      console.log(diff.diffStat)
+    }
+    if (diff.patch) {
+      console.log('\n--- Patch ---')
+      console.log(diff.patch)
+    }
+    return 0
+  }
+
+  // cleanup
+  if (!name) {
+    console.error(
+      'Usage: agent-wrangler worktree cleanup <name> --workdir <dir> [--force] [--keep-branch] [--config <path>]',
+    )
+    return 1
+  }
+  const result = await cleanupWorktree(opts.workdir, allowedRoots, name, {
+    force: opts.force,
+    deleteBranch: !opts.keepBranch,
+  })
+  console.log(
+    `Cleaned up worktree "${result.name}" (removedWorktree=${result.removedWorktree}, deletedBranch=${result.deletedBranch}, clearedSessionSlots=${result.clearedSessionSlots.length > 0 ? result.clearedSessionSlots.join(',') : 'none'})`,
+  )
   return 0
 }
 
@@ -490,8 +946,8 @@ async function cmdMcpConfig(opts: ParsedCliFlags): Promise<number> {
   }
 
   const format = (opts.format ?? 'json').trim().toLowerCase()
-  if (!['json', 'toml', 'cli', 'all'].includes(format)) {
-    console.error(`Invalid --format "${opts.format}". Expected: json, toml, cli, or all.`)
+  if (!['json', 'toml', 'opencode', 'cli', 'all'].includes(format)) {
+    console.error(`Invalid --format "${opts.format}". Expected: json, toml, opencode, cli, or all.`)
     return 1
   }
 
@@ -512,6 +968,10 @@ async function cmdMcpConfig(opts: ParsedCliFlags): Promise<number> {
     console.log(snippets.toml)
     return 0
   }
+  if (format === 'opencode') {
+    console.log(snippets.opencodeJson)
+    return 0
+  }
   if (format === 'cli') {
     console.log(`# Antigravity (agy)\n${snippets.cli.agy.display}\n`)
     console.log(`# Claude Code\n${snippets.cli.claude.display}\n`)
@@ -520,8 +980,10 @@ async function cmdMcpConfig(opts: ParsedCliFlags): Promise<number> {
     return 0
   }
 
-  console.log('# Universal MCP JSON (Cursor / Qoder IDE / Claude Desktop / .mcp.json / OpenCode / other)')
+  console.log('# Universal MCP JSON (Cursor / Qoder IDE / Claude Desktop / .mcp.json / other)')
   console.log(snippets.json)
+  console.log('\n# OpenCode JSON (~/.config/opencode/opencode.json or ./opencode.json)')
+  console.log(snippets.opencodeJson)
   console.log('\n# Codex TOML (~/.codex/config.toml)')
   console.log(snippets.toml)
   console.log('\n# Native CLI registration commands')
@@ -543,7 +1005,7 @@ async function cmdInstallSkill(opts: ParsedCliFlags): Promise<number> {
   const target: SkillTarget | undefined = opts.dir ? 'agents' : normalizeSkillTarget(rawTarget)
   if (!target) {
     console.error(
-      `Unknown skill target "${rawTarget}". Supported: agents, agy, claude, codex, cursor, qoder, all`,
+      `Unknown skill target "${rawTarget}". Supported: agents, agy, claude, codex, cursor, qoder, gemini, opencode, all`,
     )
     return 1
   }
@@ -688,7 +1150,7 @@ async function registerCliHostMcp(
 async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Promise<number> {
   if (!rawHost) {
     console.error(
-      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only]',
+      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only]',
     )
     return 1
   }
@@ -696,7 +1158,7 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
   const host = normalizeHostTarget(rawHost)
   if (!host) {
     console.error(
-      `Unknown setup target "${rawHost}". Supported: agy, claude, codex, cursor, qoder, generic`,
+      `Unknown setup target "${rawHost}". Supported: agy, claude, codex, cursor, qoder, gemini, opencode, generic`,
     )
     return 1
   }
@@ -766,6 +1228,65 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
     return 0
   }
 
+  if (host === 'gemini') {
+    const installScope = toInstallScope(scope)
+    const geminiMcpPath = resolveGeminiMcpConfigPath(installScope)
+    const entry = buildMcpServerEntry({
+      configPath,
+      mcpEntryPath: absDistMcpJs,
+      useGlobalBin: opts.useGlobalBin,
+    })
+
+    if (opts.printOnly) {
+      console.log(`Gemini CLI MCP config target (--print-only): ${geminiMcpPath}`)
+      console.log(JSON.stringify({ mcpServers: { 'agent-wrangler': entry } }, null, 2))
+    } else {
+      const res = await upsertMcpJsonFile(geminiMcpPath, entry)
+      const action = res.replaced ? 'Updated' : res.existed ? 'Merged' : 'Created'
+      console.log(`${action} Gemini CLI MCP config at: ${res.filePath}`)
+    }
+
+    await maybeInstallSkillForSetup(host, scope, opts)
+    console.log('\nNext steps:')
+    console.log('  1. Start Gemini CLI and run `/mcp` to verify agent-wrangler is connected.')
+    console.log('  2. Use wrangle_agent from Gemini CLI to delegate tasks to configured workers.')
+    return 0
+  }
+
+  if (host === 'opencode') {
+    const installScope = toInstallScope(scope)
+    const openCodeConfigPath = resolveOpenCodeMcpConfigPath(installScope)
+    const openCodeEntry = buildOpenCodeMcpEntry({
+      configPath,
+      mcpEntryPath: absDistMcpJs,
+      useGlobalBin: opts.useGlobalBin,
+    })
+    // Avoid creating `.opencode/skills/` at project scope (OpenCode auto-runs npm/bun install inside `.opencode/`).
+    // Instead install to `.agents/skills/` and register `.agents/skills` in `opencode.json` `skills.paths`.
+    // For user scope, OpenCode auto-loads `~/.agents/skills/` natively.
+    const projectSkillPath = installScope === 'project' && !opts.noSkill ? '.agents/skills' : undefined
+
+    if (opts.printOnly) {
+      console.log(`OpenCode MCP config target (--print-only): ${openCodeConfigPath}`)
+      console.log(renderOpenCodeConfigJson(openCodeEntry, { skillPath: projectSkillPath }))
+    } else {
+      const res = await upsertOpenCodeConfigFile(openCodeConfigPath, openCodeEntry, {
+        skillPath: projectSkillPath,
+      })
+      const action = res.replaced ? 'Updated' : res.existed ? 'Merged' : 'Created'
+      console.log(`${action} OpenCode MCP config at: ${res.filePath}`)
+    }
+
+    await maybeInstallSkillForSetup(host, scope, opts)
+    console.log('\nNext steps:')
+    console.log('  1. Verify MCP registration:  opencode mcp list')
+    console.log('  2. Restart OpenCode to load the updated opencode.json (MCP timeout is set to 600s).')
+    console.log(
+      '  3. For long-running tasks (e.g. agy_exec UI builds), prefer wrangle_job async or keep timeout >= 600000ms.',
+    )
+    return 0
+  }
+
   // generic host
   const snippets = renderMcpConfigSnippets({
     configPath,
@@ -782,6 +1303,18 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
 
 async function main(): Promise<void> {
   const parsed = parseFlags(process.argv.slice(2))
+  if (parsed.command !== 'help') {
+    if (parsed.missingValueFlags.length > 0) {
+      console.error(`Missing value for option(s): ${parsed.missingValueFlags.join(', ')}`)
+      process.exitCode = 1
+      return
+    }
+    if (parsed.unknownFlags.length > 0) {
+      console.error(`Unknown option(s): ${parsed.unknownFlags.join(', ')}`)
+      process.exitCode = 1
+      return
+    }
+  }
   switch (parsed.command) {
     case undefined:
     case 'help':
@@ -804,6 +1337,17 @@ async function main(): Promise<void> {
       return
     case 'run':
       process.exitCode = await cmdRun(parsed)
+      return
+    case 'jobs':
+      process.exitCode = await cmdJobs(parsed)
+      return
+    case '__job-runner': {
+      const code = await cmdJobRunnerInternal(parsed)
+      process.exit(code)
+      return
+    }
+    case 'worktree':
+      process.exitCode = await cmdWorktree(parsed)
       return
     case 'mcp-config':
       process.exitCode = await cmdMcpConfig(parsed)

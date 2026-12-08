@@ -1,6 +1,7 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   ConfigValidationError,
@@ -105,6 +106,61 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
     expect(loaded.config.tools).toHaveLength(2)
     expect(loaded.config.roles).toHaveLength(3)
     expect(loaded.config.defaults.maxConcurrentPerWorkdir).toBe(4)
+    expect(loaded.config.defaults.defaultIsolation).toBe('none')
+  })
+
+  it('validates optional defaults.defaultIsolation ("none" | "worktree")', async () => {
+    const rawOk = makeValidConfig(tmpRoot)
+    rawOk.defaults.defaultIsolation = 'worktree'
+    const res = await validateConfig(rawOk)
+    expect(res.config.defaults.defaultIsolation).toBe('worktree')
+
+    const rawBad = makeValidConfig(tmpRoot)
+    ;(rawBad.defaults as unknown as Record<string, unknown>).defaultIsolation = 'docker'
+    await expectValidationError(rawBad, 'defaults.defaultIsolation')
+  })
+
+  it('SPEC-002 validates optional defaults.injectWranglerMd, maxWranglerMdChars, and maxSummaryChars with backward compatibility', async () => {
+    // Omitted fields resolve to spec defaults
+    const legacy = makeValidConfig(tmpRoot)
+    const legacyRes = await validateConfig(legacy)
+    expect(legacyRes.config.defaults.injectWranglerMd).toBe(true)
+    expect(legacyRes.config.defaults.maxWranglerMdChars).toBe(4000)
+    expect(legacyRes.config.defaults.maxSummaryChars).toBe(4000)
+
+    // Legacy config with maxOutputChars < 4000 remains valid and caps default maxSummaryChars
+    const legacySmall = makeValidConfig(tmpRoot)
+    legacySmall.defaults.maxOutputChars = 1000
+    const smallRes = await validateConfig(legacySmall)
+    expect(smallRes.config.defaults.maxSummaryChars).toBe(1000)
+
+    // Explicit valid overrides
+    const custom = makeValidConfig(tmpRoot)
+    custom.defaults.injectWranglerMd = false
+    custom.defaults.maxWranglerMdChars = 2500
+    custom.defaults.maxSummaryChars = 3000
+    const customRes = await validateConfig(custom)
+    expect(customRes.config.defaults.injectWranglerMd).toBe(false)
+    expect(customRes.config.defaults.maxWranglerMdChars).toBe(2500)
+    expect(customRes.config.defaults.maxSummaryChars).toBe(3000)
+
+    // Invalid types and bounds
+    const badInject = makeValidConfig(tmpRoot)
+    ;(badInject.defaults as unknown as Record<string, unknown>).injectWranglerMd = 'yes'
+    await expectValidationError(badInject, 'defaults.injectWranglerMd')
+
+    const badMdChars = makeValidConfig(tmpRoot)
+    badMdChars.defaults.maxWranglerMdChars = 199
+    await expectValidationError(badMdChars, 'defaults.maxWranglerMdChars')
+
+    const badSumMin = makeValidConfig(tmpRoot)
+    badSumMin.defaults.maxSummaryChars = 100
+    await expectValidationError(badSumMin, 'defaults.maxSummaryChars')
+
+    const badSumMax = makeValidConfig(tmpRoot)
+    badSumMax.defaults.maxOutputChars = 2000
+    badSumMax.defaults.maxSummaryChars = 2500
+    await expectValidationError(badSumMax, 'defaults.maxSummaryChars')
   })
 
   it('#1 rejects duplicate tool names', async () => {
@@ -296,5 +352,119 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
       if (prevPrimary === undefined) delete process.env.AGENT_WRANGLER_CONFIG
       else process.env.AGENT_WRANGLER_CONFIG = prevPrimary
     }
+  })
+
+  it('SPEC-003 validates defaults.jobRetentionHours (default 168, positive integer >= 1)', async () => {
+    const base = makeValidConfig(tmpRoot)
+    const defaultRes = await validateConfig(base)
+    expect(defaultRes.config.defaults.jobRetentionHours).toBe(168)
+
+    const custom = makeValidConfig(tmpRoot)
+    custom.defaults.jobRetentionHours = 24
+    const customRes = await validateConfig(custom)
+    expect(customRes.config.defaults.jobRetentionHours).toBe(24)
+
+    for (const invalid of [0, -5, 1.5]) {
+      const bad = makeValidConfig(tmpRoot)
+      bad.defaults.jobRetentionHours = invalid
+      await expectValidationError(bad, 'defaults.jobRetentionHours')
+    }
+  })
+
+  it('SPEC-004 Scenario OPS-B & REQ-REL-01: loads pure v0.4.0 config cleanly and consolidates config.schema.json', async () => {
+    // Pure v0.4.0 config containing NONE of the post-v0.4.0 defaults.* fields
+    const v040Raw = {
+      tools: makeValidConfig(tmpRoot).tools,
+      roles: makeValidConfig(tmpRoot).roles,
+      defaults: {
+        resume: true,
+        timeoutMs: 1_800_000,
+        maxOutputChars: 20_000,
+      },
+      security: {
+        allowedRoots: [tmpRoot],
+      },
+    }
+    const v040Path = path.join(tmpRoot, 'v040-legacy-config.json')
+    await writeFile(v040Path, JSON.stringify(v040Raw, null, 2), 'utf8')
+
+    const loaded = await loadConfig(v040Path)
+    expect(loaded.config.defaults).toEqual({
+      resume: true,
+      timeoutMs: 1_800_000,
+      maxOutputChars: 20_000,
+      maxConcurrentPerWorkdir: 4,
+      defaultIsolation: 'none',
+      injectWranglerMd: true,
+      maxWranglerMdChars: 4000,
+      maxSummaryChars: 4000,
+      jobRetentionHours: 168,
+    })
+
+    // Verify config.schema.json consolidates all v0.5.0 fields with additionalProperties: false
+    const schemaPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'config.schema.json')
+    const schema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+      additionalProperties: boolean
+      properties: {
+        tools: { items: { additionalProperties: boolean; properties: { accessArgs: { additionalProperties: boolean }; result: { additionalProperties: boolean } } } }
+        roles: { items: { additionalProperties: boolean } }
+        defaults: {
+          required: string[]
+          additionalProperties: boolean
+          properties: Record<string, { default?: unknown; minimum?: number; enum?: string[]; type?: string }>
+        }
+        security: { additionalProperties: boolean }
+      }
+    }
+
+    expect(schema.additionalProperties).toBe(false)
+    expect(schema.properties.tools.items.additionalProperties).toBe(false)
+    expect(schema.properties.tools.items.properties.accessArgs.additionalProperties).toBe(false)
+    expect(schema.properties.tools.items.properties.result.additionalProperties).toBe(false)
+    expect(schema.properties.roles.items.additionalProperties).toBe(false)
+    expect(schema.properties.defaults.additionalProperties).toBe(false)
+    expect(schema.properties.security.additionalProperties).toBe(false)
+
+    // None of the post-v0.4.0 defaults fields are required
+    expect(schema.properties.defaults.required).toEqual(['resume', 'timeoutMs', 'maxOutputChars'])
+
+    const dp = schema.properties.defaults.properties
+    expect(dp.injectWranglerMd).toMatchObject({ type: 'boolean', default: true })
+    expect(dp.maxWranglerMdChars).toMatchObject({ type: 'integer', minimum: 200, default: 4000 })
+    expect(dp.maxSummaryChars).toMatchObject({ type: 'integer', minimum: 200, default: 4000 })
+    expect(dp.defaultIsolation).toMatchObject({
+      type: 'string',
+      enum: ['none', 'worktree'],
+      default: 'none',
+    })
+    expect(dp.jobRetentionHours).toMatchObject({ type: 'integer', minimum: 1, default: 168 })
+  })
+
+  it('Review P2-3 regression: rejects unknown config properties matching additionalProperties: false and warns on --approval-mode yolo', async () => {
+    const badRoot = { ...makeValidConfig(tmpRoot), extraRootField: true }
+    await expectValidationError(badRoot, 'extraRootField')
+
+    const badDefaults = makeValidConfig(tmpRoot)
+    ;(badDefaults.defaults as unknown as Record<string, unknown>).maxSummaryChar = 2000
+    await expectValidationError(badDefaults, 'defaults.maxSummaryChar')
+
+    const badTool = makeValidConfig(tmpRoot)
+    ;(badTool.tools[0] as unknown as Record<string, unknown>).unknownToolKey = 123
+    await expectValidationError(badTool, 'tools[0].unknownToolKey')
+
+    const badRole = makeValidConfig(tmpRoot)
+    ;(badRole.roles[0] as unknown as Record<string, unknown>).unknownRoleKey = 'x'
+    await expectValidationError(badRole, 'roles[0].unknownRoleKey')
+
+    const badSec = makeValidConfig(tmpRoot)
+    ;(badSec.security as unknown as Record<string, unknown>).extraSec = true
+    await expectValidationError(badSec, 'security.extraSec')
+
+    const geminiYolo = makeValidConfig(tmpRoot)
+    geminiYolo.tools[0]!.accessArgs!.write = ['--approval-mode', 'yolo']
+    const res = await validateConfig(geminiYolo)
+    expect(
+      res.warnings.some((w) => w.includes('tools[0].accessArgs.write') && w.includes('--approval-mode yolo')),
+    ).toBe(true)
   })
 })

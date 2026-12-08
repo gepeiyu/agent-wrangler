@@ -81,53 +81,53 @@ Establish a clean post-`v0.4.0` baseline and lock down the tracked product roadm
 
 Give write-capable workers safe, inspectable Git isolation without silent commits or merges, and standardize accurate diff verification metadata.
 
-- [ ] Add `src/worktree.ts` wrapping native `git worktree` (`shell: false`) under `<repo>/.agent-wrangler/worktrees/` with `.gitignore` / `.git/info/exclude` hygiene checks
-- [ ] Add optional `isolation: "worktree"`, `worktreeName`, `baseRef`, and `keepWorktree` options to `wrangle_agent` and `agent-wrangler run`:
+- [x] Add `src/worktree.ts` wrapping native `git worktree` (`shell: false`) under `<repo>/.agent-wrangler/worktrees/` with `.gitignore` / `.git/info/exclude` hygiene checks
+- [x] Add optional `isolation: "worktree"`, `worktreeName`, `baseRef`, and `keepWorktree` options to `wrangle_agent` and `agent-wrangler run`:
   - Default (no `worktreeName`): bind to `sessionSlot` so `execution` -> `rework` preserves both worktree state and `cwd`-scoped CLI sessions; `resetSession: true` resets cleanly
   - Explicit `worktreeName`: isolate parallel/independent worktrees on dedicated `wrangler/<name>` branches
   - Default retention keeps worktrees on disk until explicitly cleaned up (no silent auto-commit or auto-merge)
-- [ ] Add `wrangle_worktree` MCP tool (`list`, `diff`, `cleanup`) and `agent-wrangler worktree <list|diff|cleanup>` CLI parity
-- [ ] Standardize verification metadata envelope (`branch`, `worktreePath`, `changedFilesCount`, `diffStat`, `mainWorktreeDirty`) in `src/run-tool.ts` and `src/description.ts`, combining `git status --porcelain` and `git diff --stat` so untracked files are accurately counted and dirty main working trees emit a clear notice
+- [x] Add `wrangle_worktree` MCP tool (`list`, `diff`, `cleanup`) and `agent-wrangler worktree <list|diff|cleanup>` CLI parity
+- [x] Standardize verification metadata envelope (`branch`, `worktreePath`, `changedFilesCount`, `diffStat`, `mainWorktreeDirty`) in `src/run-tool.ts` and `src/description.ts`, combining `git status --porcelain` and `git diff --stat` so untracked files are accurately counted and dirty main working trees emit a clear notice
 
 ### `v0.4.3` — Markdown Orchestration Protocol
 
 Establish Git-tracked read-only project conventions and always-persisted file-backed worker reports to keep host context clean and reproducible.
 
-- [ ] Support project-level `.agent-wrangler/WRANGLER.md` (or root `WRANGLER.md`) as **read-only project conventions**:
+- [x] Support project-level `.agent-wrangler/WRANGLER.md` (or root `WRANGLER.md`) as **read-only project conventions**:
   - Expose discovered path/summary via `wrangle_list_roles` and `SKILL.md`
   - Inject bounded-length project conventions into worker prompts **only on fresh session creation** (never duplicated on resume)
   - Strictly enforce that `WRANGLER.md` can never override `security.allowedRoots`, tool commands, or `writePolicy` / `accessArgs`
-- [ ] Always persist full worker outputs to `.agent-wrangler/reports/<id>.md` (with run metadata header) and return a deterministic bounded summary + `reportPath` + diff stat to minimize host token burn
-- [ ] Upgrade `skills/agent-wrangler/SKILL.md` SOP for the full lifecycle: inspect roles & `WRANGLER.md` -> decompose -> isolate in worktree -> verify diff/tests & report -> rework or clean up
+- [x] Always persist full worker outputs to `.agent-wrangler/reports/<id>.md` (with run metadata header) and return a deterministic bounded summary + `reportPath` + diff stat to minimize host token burn
+- [x] Upgrade `skills/agent-wrangler/SKILL.md` SOP for the full lifecycle: inspect roles & `WRANGLER.md` -> decompose -> isolate in worktree -> verify diff/tests & report -> rework or clean up
 
 ### `v0.4.4` — Daemonless Async Parallel Jobs & Cross-Process Locking
 
 Enable reliable concurrent multi-worker runs across isolated worktrees without introducing a resident daemon.
 
-- [ ] Upgrade `.agent-wrangler/` concurrency from in-process memory locks to **cross-process file locking** (`.agent-wrangler/locks/` with PID metadata and stale-lock recovery) for `sessions.json` and `jobs/`
-- [ ] Add file-backed `src/job-store.ts` persisting `.agent-wrangler/jobs/<jobId>.json` (wrapper PID, worker PID, role, slot, worktree, status, exitCode, durationMs, log/report paths) with on-demand PID liveness and stale-job reconciliation
-- [ ] Implement a per-job short-lived detached runner wrapper (exits immediately upon worker completion) handling `timeoutMs`, `resumeFailed` fallback, `sessionId` commit, report persistence, and final job status writeback
-- [ ] Expose a single consolidated `wrangle_job` MCP tool (`action: "start" | "status" | "collect" | "cancel" | "list"`) — keeping the full MCP server at **6 tools** — with per-job isolated worktree allocation for concurrent runs
-- [ ] Add full CLI parity via `agent-wrangler jobs <list|show|wait|cancel|prune>` and `agent-wrangler run --async`
+- [x] Upgrade `.agent-wrangler/` concurrency from in-process memory locks to **cross-process file locking** (`.agent-wrangler/locks/` with PID metadata and stale-lock recovery) for `sessions.json` and `jobs/`
+- [x] Add file-backed `src/job-store.ts` persisting `.agent-wrangler/jobs/<jobId>.json` (wrapper PID, worker PID, role, slot, worktree, status, exitCode, durationMs, log/report paths) with on-demand PID liveness and stale-job reconciliation
+- [x] Implement a per-job short-lived detached runner wrapper (exits immediately upon worker completion) handling `timeoutMs`, `resumeFailed` fallback, `sessionId` commit, report persistence, and final job status writeback
+- [x] Expose a single consolidated `wrangle_job` MCP tool (`action: "start" | "status" | "collect" | "cancel" | "list"`) — keeping the full MCP server at **6 tools** — with per-job isolated worktree allocation for concurrent runs
+- [x] Add full CLI parity via `agent-wrangler jobs <list|show|wait|cancel|prune>` and `agent-wrangler run --async`
 
 ### `v0.4.5` — Project Bootstrap, Ecosystem Presets & Release Automation
 
 Streamline per-repository onboarding, expand presets on demand, and automate GitHub + npm releases.
 
-- [ ] Add `agent-wrangler init --project` to scaffold `.agent-wrangler/`, a starter `WRANGLER.md`, and `.gitignore` entries
-- [ ] Add additional CLI presets and host integrations as ecosystem demand warrants (initial candidates: Gemini CLI `gemini`, OpenCode `opencode`)
-- [ ] Record lightweight local run duration and summary metrics in the job/report ledger
-- [ ] Add tag-triggered GitHub Release and **npm publish** workflow (enabling zero-clone `npx agent-wrangler` / `npx agent-wrangler-mcp`)
+- [x] Add `agent-wrangler init --project` to scaffold `.agent-wrangler/`, a starter `WRANGLER.md`, and `.gitignore` entries
+- [x] Add additional CLI presets and host integrations as ecosystem demand warrants (shipped Gemini CLI `gemini` worker preset + `setup gemini` host integration; OpenCode remains supported via `setup generic` / custom `tools[]`)
+- [x] Record lightweight local run duration and summary metrics in the job/report ledger
+- [x] Add tag-triggered GitHub Release and **npm publish** workflow (enabling zero-clone `npx agent-wrangler` / `npx agent-wrangler-mcp`)
 
 ### `v0.5.0` — Complete Lightweight Orchestrator Milestone
 
 Consolidate all `v0.4.x` milestones into a polished, cross-platform verified milestone release.
 
-- [ ] Complete end-to-end integration polish across all 6 MCP tools, CLI commands, and the upgraded `SKILL.md` SOP
-- [ ] Finalize `config.schema.json` covering all `v0.5.0` configuration fields (worktree defaults, `WRANGLER.md` injection budget, report summary limits, job retention)
-- [ ] Verify full cross-platform E2E test coverage on Ubuntu and Windows (Git worktrees, cross-process file locks, detached job wrappers, and Windows `.cmd` shim execution)
-- [ ] Update bilingual documentation (`README.md` / `README.zh-CN.md`) and `CHANGELOG.md`
-- [ ] Publish official `v0.5.0` milestone release on GitHub Releases and npm
+- [x] Complete end-to-end integration polish across all 6 MCP tools, CLI commands, and the upgraded `SKILL.md` SOP
+- [x] Finalize `config.schema.json` covering all `v0.5.0` configuration fields (worktree defaults, `WRANGLER.md` injection budget, report summary limits, job retention)
+- [x] Verify full cross-platform E2E test coverage on Ubuntu and Windows (Git worktrees, cross-process file locks, detached job wrappers, and Windows `.cmd` shim execution)
+- [x] Update bilingual documentation (`README.md` / `README.zh-CN.md`) and `CHANGELOG.md`
+- [ ] Publish official `v0.5.0` milestone release on GitHub Releases and npm (ready for `v0.5.0` tag push)
 
 ---
 

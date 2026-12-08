@@ -1,9 +1,11 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { atomicRenameWithRetry } from './session-store.js'
 import type {
   Access,
+  IsolationMode,
   RawWranglerConfig,
   RoleConfig,
   ToolConfig,
@@ -15,10 +17,80 @@ import { ALLOWED_PLACEHOLDERS, findPlaceholders } from './utils.js'
 import { canonicalizeExistingDir } from './workdir.js'
 
 const DANGEROUS_FLAG_RE =
-  /^(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--force|--yolo|--no-sandbox)$/i
+  /^(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--force|--yolo|--no-sandbox|--approval-mode=yolo)$/i
+
+const ROOT_ALLOWED_KEYS = new Set(['$schema', 'tools', 'roles', 'defaults', 'security'])
+const TOOL_ALLOWED_KEYS = new Set([
+  'name',
+  'description',
+  'command',
+  'createTemplate',
+  'resumeTemplate',
+  'accessArgs',
+  'promptVia',
+  'result',
+  'sessionIdPath',
+  'sessionIdRegex',
+  'resumeFailurePattern',
+  'env',
+  'timeoutMs',
+])
+const ACCESS_ARGS_ALLOWED_KEYS = new Set(['readonly', 'write'])
+const RESULT_ALLOWED_KEYS = new Set(['from', 'path'])
+const ROLE_ALLOWED_KEYS = new Set(['name', 'tool', 'sessionSlot', 'access', 'description'])
+const DEFAULTS_ALLOWED_KEYS = new Set([
+  'resume',
+  'timeoutMs',
+  'maxOutputChars',
+  'maxConcurrentPerWorkdir',
+  'defaultIsolation',
+  'injectWranglerMd',
+  'maxWranglerMdChars',
+  'maxSummaryChars',
+  'jobRetentionHours',
+])
+const SECURITY_ALLOWED_KEYS = new Set(['allowedRoots'])
+
+function checkUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  prefix: string,
+  issues: ValidationIssue[],
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      issues.push({
+        path: prefix ? `${prefix}.${key}` : key,
+        message: `Unknown configuration property "${key}" (not allowed by config.schema.json)`,
+      })
+    }
+  }
+}
+
+function findDangerousFlags(args: readonly string[]): Array<{ index: number; flag: string }> {
+  const hits: Array<{ index: number; flag: string }> = []
+  for (let i = 0; i < args.length; i++) {
+    const el = args[i]!
+    if (DANGEROUS_FLAG_RE.test(el)) {
+      hits.push({ index: i, flag: el })
+    } else if (
+      el.toLowerCase() === '--approval-mode' &&
+      args[i + 1]?.toLowerCase() === 'yolo'
+    ) {
+      hits.push({ index: i, flag: `${el} ${args[i + 1]!}` })
+    }
+  }
+  return hits
+}
 
 const DESCRIPTION_WARN_LENGTH = 200
 const DEFAULT_MAX_CONCURRENT_PER_WORKDIR = 4
+const DEFAULT_INJECT_WRANGLER_MD = true
+const DEFAULT_MAX_WRANGLER_MD_CHARS = 4_000
+const MIN_WRANGLER_MD_CHARS = 200
+const DEFAULT_MAX_SUMMARY_CHARS = 4_000
+const MIN_SUMMARY_CHARS = 200
+const DEFAULT_JOB_RETENTION_HOURS = 168
 
 export class ConfigValidationError extends Error {
   constructor(
@@ -132,6 +204,7 @@ export async function validateConfig(
   if (!isPlainObject(raw)) {
     throw new ConfigValidationError([{ path: '$', message: 'Config root must be a JSON object' }])
   }
+  checkUnknownKeys(raw, ROOT_ALLOWED_KEYS, '', issues)
 
   // ── tools ──
   const toolsRaw = raw.tools
@@ -149,6 +222,7 @@ export async function validateConfig(
         issues.push({ path: prefix, message: 'Tool entry must be an object' })
         continue
       }
+      checkUnknownKeys(item, TOOL_ALLOWED_KEYS, prefix, issues)
 
       const name = typeof item.name === 'string' ? item.name.trim() : ''
       if (!name) {
@@ -163,7 +237,7 @@ export async function validateConfig(
       if (!description) {
         issues.push({
           path: `${prefix}.description`,
-          message: 'Must be a non-empty string (§6.5)',
+          message: 'Must be a non-empty string',
         })
       } else if (description.length > DESCRIPTION_WARN_LENGTH) {
         warnings.push(
@@ -188,6 +262,7 @@ export async function validateConfig(
       if (!isPlainObject(item.result)) {
         issues.push({ path: `${prefix}.result`, message: 'Must be an object with "from"' })
       } else {
+        checkUnknownKeys(item.result, RESULT_ALLOWED_KEYS, `${prefix}.result`, issues)
         const from = item.result.from
         if (from === 'stdout') {
           resultCfg = { from: 'stdout' }
@@ -252,11 +327,11 @@ export async function validateConfig(
               message: '{{accessArgs}} must occupy its own template element',
             })
           }
-          if (DANGEROUS_FLAG_RE.test(el)) {
-            warnings.push(
-              `${tplPath}[${tIdx}] contains permission-bypass flag "${el}" outside accessArgs.write`,
-            )
-          }
+        }
+        for (const hit of findDangerousFlags(tpl)) {
+          warnings.push(
+            `${tplPath}[${hit.index}] contains permission-bypass flag "${hit.flag}" outside accessArgs.write`,
+          )
         }
 
         if (placeholders.includes('accessArgs')) {
@@ -324,6 +399,7 @@ export async function validateConfig(
         if (!isPlainObject(item.accessArgs)) {
           issues.push({ path: `${prefix}.accessArgs`, message: 'Must be an object' })
         } else {
+          checkUnknownKeys(item.accessArgs, ACCESS_ARGS_ALLOWED_KEYS, `${prefix}.accessArgs`, issues)
           const ro = item.accessArgs.readonly
           const wr = item.accessArgs.write
           if (!isStringArray(ro)) {
@@ -340,19 +416,15 @@ export async function validateConfig(
           }
           if (isStringArray(ro) && isStringArray(wr)) {
             accessArgs = { readonly: ro, write: wr }
-            for (const flag of ro) {
-              if (DANGEROUS_FLAG_RE.test(flag)) {
-                warnings.push(
-                  `${prefix}.accessArgs.readonly contains permission-bypass flag "${flag}"`,
-                )
-              }
+            for (const hit of findDangerousFlags(ro)) {
+              warnings.push(
+                `${prefix}.accessArgs.readonly contains permission-bypass flag "${hit.flag}"`,
+              )
             }
-            for (const flag of wr) {
-              if (DANGEROUS_FLAG_RE.test(flag)) {
-                warnings.push(
-                  `${prefix}.accessArgs.write enables permission-bypass flag "${flag}" — ensure allowedRoots and role access are properly scoped`,
-                )
-              }
+            for (const hit of findDangerousFlags(wr)) {
+              warnings.push(
+                `${prefix}.accessArgs.write enables permission-bypass flag "${hit.flag}" — ensure allowedRoots and role access are properly scoped`,
+              )
             }
           }
         }
@@ -495,6 +567,7 @@ export async function validateConfig(
         issues.push({ path: prefix, message: 'Role entry must be an object' })
         continue
       }
+      checkUnknownKeys(item, ROLE_ALLOWED_KEYS, prefix, issues)
 
       const name = typeof item.name === 'string' ? item.name.trim() : ''
       if (!name) {
@@ -526,7 +599,7 @@ export async function validateConfig(
       if (!description) {
         issues.push({
           path: `${prefix}.description`,
-          message: 'Must be a non-empty string (§6.5)',
+          message: 'Must be a non-empty string',
         })
       } else if (description.length > DESCRIPTION_WARN_LENGTH) {
         warnings.push(
@@ -561,10 +634,17 @@ export async function validateConfig(
   let timeoutMs = 1_800_000
   let maxOutputChars = 20_000
   let maxConcurrentPerWorkdir = DEFAULT_MAX_CONCURRENT_PER_WORKDIR
+  let defaultIsolation: IsolationMode = 'none'
+  let injectWranglerMd = DEFAULT_INJECT_WRANGLER_MD
+  let maxWranglerMdChars = DEFAULT_MAX_WRANGLER_MD_CHARS
+  let maxSummaryChars = DEFAULT_MAX_SUMMARY_CHARS
+  let jobRetentionHours = DEFAULT_JOB_RETENTION_HOURS
+  let hasValidMaxOutputChars = false
 
   if (!isPlainObject(raw.defaults)) {
     issues.push({ path: 'defaults', message: 'Must be an object' })
   } else {
+    checkUnknownKeys(raw.defaults, DEFAULTS_ALLOWED_KEYS, 'defaults', issues)
     if (typeof raw.defaults.resume !== 'boolean') {
       issues.push({ path: 'defaults.resume', message: 'Must be a boolean' })
     } else {
@@ -581,6 +661,7 @@ export async function validateConfig(
       issues.push({ path: 'defaults.maxOutputChars', message: 'Must be a positive integer' })
     } else {
       maxOutputChars = raw.defaults.maxOutputChars
+      hasValidMaxOutputChars = true
     }
 
     if (raw.defaults.maxConcurrentPerWorkdir !== undefined) {
@@ -593,6 +674,74 @@ export async function validateConfig(
         maxConcurrentPerWorkdir = raw.defaults.maxConcurrentPerWorkdir
       }
     }
+
+    if (raw.defaults.defaultIsolation !== undefined) {
+      if (raw.defaults.defaultIsolation !== 'none' && raw.defaults.defaultIsolation !== 'worktree') {
+        issues.push({
+          path: 'defaults.defaultIsolation',
+          message: 'Must be "none" or "worktree" if provided',
+        })
+      } else {
+        defaultIsolation = raw.defaults.defaultIsolation
+      }
+    }
+
+    if (raw.defaults.injectWranglerMd !== undefined) {
+      if (typeof raw.defaults.injectWranglerMd !== 'boolean') {
+        issues.push({
+          path: 'defaults.injectWranglerMd',
+          message: 'Must be a boolean if provided',
+        })
+      } else {
+        injectWranglerMd = raw.defaults.injectWranglerMd
+      }
+    }
+
+    if (raw.defaults.maxWranglerMdChars !== undefined) {
+      if (
+        !isPositiveInt(raw.defaults.maxWranglerMdChars) ||
+        raw.defaults.maxWranglerMdChars < MIN_WRANGLER_MD_CHARS
+      ) {
+        issues.push({
+          path: 'defaults.maxWranglerMdChars',
+          message: `Must be an integer >= ${MIN_WRANGLER_MD_CHARS} if provided`,
+        })
+      } else {
+        maxWranglerMdChars = raw.defaults.maxWranglerMdChars
+      }
+    }
+
+    if (raw.defaults.maxSummaryChars !== undefined) {
+      if (
+        !isPositiveInt(raw.defaults.maxSummaryChars) ||
+        raw.defaults.maxSummaryChars < MIN_SUMMARY_CHARS
+      ) {
+        issues.push({
+          path: 'defaults.maxSummaryChars',
+          message: `Must be an integer >= ${MIN_SUMMARY_CHARS} if provided`,
+        })
+      } else if (hasValidMaxOutputChars && raw.defaults.maxSummaryChars > maxOutputChars) {
+        issues.push({
+          path: 'defaults.maxSummaryChars',
+          message: `Must be <= defaults.maxOutputChars (${maxOutputChars})`,
+        })
+      } else {
+        maxSummaryChars = raw.defaults.maxSummaryChars
+      }
+    } else if (hasValidMaxOutputChars) {
+      maxSummaryChars = Math.min(DEFAULT_MAX_SUMMARY_CHARS, maxOutputChars)
+    }
+
+    if (raw.defaults.jobRetentionHours !== undefined) {
+      if (!isPositiveInt(raw.defaults.jobRetentionHours)) {
+        issues.push({
+          path: 'defaults.jobRetentionHours',
+          message: 'Must be an integer >= 1 if provided',
+        })
+      } else {
+        jobRetentionHours = raw.defaults.jobRetentionHours
+      }
+    }
   }
 
   // ── security ──
@@ -600,35 +749,38 @@ export async function validateConfig(
   const canonicalAllowedRoots: string[] = []
   if (!isPlainObject(raw.security)) {
     issues.push({ path: 'security', message: 'Must be an object' })
-  } else if (!Array.isArray(raw.security.allowedRoots) || raw.security.allowedRoots.length === 0) {
-    issues.push({
-      path: 'security.allowedRoots',
-      message: 'Must be a non-empty array of existing absolute directory paths',
-    })
   } else {
-    for (let idx = 0; idx < raw.security.allowedRoots.length; idx++) {
-      const rootPath = raw.security.allowedRoots[idx]
-      const rootField = `security.allowedRoots[${idx}]`
-      if (typeof rootPath !== 'string' || rootPath.trim().length === 0) {
-        issues.push({ path: rootField, message: 'Must be a non-empty absolute path string' })
-        continue
-      }
-      if (!path.isAbsolute(rootPath)) {
-        issues.push({ path: rootField, message: `Must be an absolute path: ${rootPath}` })
-        continue
-      }
-      allowedRoots.push(rootPath)
-      if (options.skipFilesystemCheck) {
-        canonicalAllowedRoots.push(path.resolve(rootPath))
-      } else {
-        try {
-          const canonical = await canonicalizeExistingDir(rootPath, rootField)
-          canonicalAllowedRoots.push(canonical)
-        } catch (err) {
-          issues.push({
-            path: rootField,
-            message: err instanceof Error ? err.message : String(err),
-          })
+    checkUnknownKeys(raw.security, SECURITY_ALLOWED_KEYS, 'security', issues)
+    if (!Array.isArray(raw.security.allowedRoots) || raw.security.allowedRoots.length === 0) {
+      issues.push({
+        path: 'security.allowedRoots',
+        message: 'Must be a non-empty array of existing absolute directory paths',
+      })
+    } else {
+      for (let idx = 0; idx < raw.security.allowedRoots.length; idx++) {
+        const rootPath = raw.security.allowedRoots[idx]
+        const rootField = `security.allowedRoots[${idx}]`
+        if (typeof rootPath !== 'string' || rootPath.trim().length === 0) {
+          issues.push({ path: rootField, message: 'Must be a non-empty absolute path string' })
+          continue
+        }
+        if (!path.isAbsolute(rootPath)) {
+          issues.push({ path: rootField, message: `Must be an absolute path: ${rootPath}` })
+          continue
+        }
+        allowedRoots.push(rootPath)
+        if (options.skipFilesystemCheck) {
+          canonicalAllowedRoots.push(path.resolve(rootPath))
+        } else {
+          try {
+            const canonical = await canonicalizeExistingDir(rootPath, rootField)
+            canonicalAllowedRoots.push(canonical)
+          } catch (err) {
+            issues.push({
+              path: rootField,
+              message: err instanceof Error ? err.message : String(err),
+            })
+          }
         }
       }
     }
@@ -647,6 +799,11 @@ export async function validateConfig(
         timeoutMs,
         maxOutputChars,
         maxConcurrentPerWorkdir,
+        defaultIsolation,
+        injectWranglerMd,
+        maxWranglerMdChars,
+        maxSummaryChars,
+        jobRetentionHours,
       },
       security: {
         allowedRoots,
@@ -714,7 +871,7 @@ export async function saveConfig(
   const tmpPath = path.join(dir, `.config.${randomBytes(6).toString('hex')}.tmp`)
   try {
     await writeFile(tmpPath, payload, 'utf8')
-    await rename(tmpPath, configPath)
+    await atomicRenameWithRetry(tmpPath, configPath)
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => undefined)
     throw err

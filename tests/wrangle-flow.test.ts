@@ -562,8 +562,130 @@ describe('Wrangle end-to-end orchestration (§14-A #3-#12)', () => {
     await expect(access(path.join(freshProj, STATE_DIR_NAME, 'sessions.json'))).resolves.toBeUndefined()
 
     const cleared = await clearSlot(freshProj, 'execution')
-    expect(cleared).toEqual({ cleared: true, stateDirName: STATE_DIR_NAME })
+    expect(cleared).toEqual({
+      cleared: true,
+      stateDirName: STATE_DIR_NAME,
+      resolvedSlotKey: 'execution',
+    })
     const afterClear = await listSlots(freshProj)
     expect(afterClear.slots.execution).toBeUndefined()
+  })
+
+  it('SPEC-001 flow: execution->rework worktree reuse, keepWorktree=false retention guard, and formatHeader tokens', async () => {
+    const wtProj = path.join(rootDir, 'wt-flow-proj')
+    await mkdir(wtProj, { recursive: true })
+    await execFileAsync('git', ['init', '-q'], { cwd: wtProj, windowsHide: true })
+    await execFileAsync('git', ['config', 'user.email', 'flow@test.local'], {
+      cwd: wtProj,
+      windowsHide: true,
+    })
+    await execFileAsync('git', ['config', 'user.name', 'Flow Test'], {
+      cwd: wtProj,
+      windowsHide: true,
+    })
+    await writeFile(
+      path.join(wtProj, '.git', 'info', 'exclude'),
+      '.mock-cli-sessions/\n.agent-wrangler/\n',
+      { flag: 'a' },
+    )
+    await writeFile(path.join(wtProj, 'base.ts'), 'export const base = 1\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: wtProj, windowsHide: true })
+    await execFileAsync('git', ['commit', '-q', '-m', 'init'], { cwd: wtProj, windowsHide: true })
+
+    const base = await buildMockConfig([rootDir])
+    const writeCfg = await buildMockConfig([rootDir], {
+      tools: [
+        base.toolsByName['planner-cli']!,
+        {
+          ...base.toolsByName['executor-cli']!,
+          createTemplate: [
+            mockCliPath,
+            '--mode',
+            'file',
+            '--stdin',
+            '--write-file',
+            'flow-edit.ts',
+            '{{accessArgs}}',
+            '--output-file',
+            '{{outputFile}}',
+          ],
+          resumeTemplate: [
+            mockCliPath,
+            '--mode',
+            'file',
+            '--stdin',
+            '--write-file',
+            'flow-edit.ts',
+            '{{accessArgs}}',
+            '--resume',
+            '{{sessionId}}',
+            '--output-file',
+            '{{outputFile}}',
+          ],
+        },
+      ],
+    })
+
+    // 1. execution -> rework reuses slot-bound worktree and session
+    const execRes = await executeWrangle(writeCfg, {
+      role: 'execution',
+      workdir: wtProj,
+      prompt: 'initial worktree impl',
+      isolation: 'worktree',
+    })
+    const execHeader = formatHeader(execRes)
+    expect(execHeader).toContain('worktree=slot-execution')
+    expect(execHeader).toContain('branch=wrangler/slot-execution')
+    expect(execHeader).toContain('changed=1')
+
+    const reworkRes = await executeWrangle(writeCfg, {
+      role: 'rework',
+      workdir: wtProj,
+      prompt: 'follow-up rework with keepWorktree=false',
+      isolation: 'worktree',
+      keepWorktree: false,
+    })
+    expect(reworkRes.reusedSession).toBe(true)
+    expect(reworkRes.sessionId).toBe(execRes.sessionId)
+    // Dirty worktree MUST be retained with warning even when keepWorktree=false
+    expect(reworkRes.output).toContain('[warning]')
+    expect(reworkRes.output).toContain('keepWorktree=false')
+    await expect(access(reworkRes.verification!.worktreePath!)).resolves.toBeUndefined()
+
+    // 2. Clean worktree with keepWorktree=false is automatically deleted
+    const cleanRes = await executeWrangle(base, {
+      role: 'execution',
+      workdir: wtProj,
+      prompt: 'no file edits',
+      isolation: 'worktree',
+      worktreeName: 'clean-auto-del',
+      keepWorktree: false,
+    })
+    await expect(access(cleanRes.verification!.worktreePath!)).rejects.toThrow()
+
+    // 3. isolation="none" formatHeader: includes changed=<n> for write role in git repo, omits for readonly
+    const noneWrite = await executeWrangle(base, {
+      role: 'execution',
+      workdir: wtProj,
+      prompt: 'none write',
+    })
+    expect(formatHeader(noneWrite)).toContain('changed=0')
+
+    const noneReadonly = await executeWrangle(base, {
+      role: 'planning',
+      workdir: wtProj,
+      prompt: 'none readonly',
+    })
+    expect(formatHeader(noneReadonly)).not.toContain('changed=')
+
+    // 4. formatHeader includes commits=<n> when commitsAhead > 0
+    const fakeCommittedHeader = formatHeader({
+      ...execRes,
+      verification: {
+        ...execRes.verification!,
+        commitsAhead: 2,
+      },
+    })
+    expect(fakeCommittedHeader).toContain('commits=2')
   })
 })

@@ -122,6 +122,7 @@ async function initTempGitRepo(dir: string): Promise<void> {
       cwd: dir,
       timeout: 3000,
       windowsHide: true,
+      shell: false,
     })
   } catch {
     // Non-fatal if git is unavailable.

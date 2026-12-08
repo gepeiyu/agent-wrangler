@@ -18,10 +18,25 @@ import {
   resolveConfigPath,
 } from './config.js'
 import { buildWrangleDescription, formatHeader } from './description.js'
+import { cancelJob, startJob, waitForJob } from './job-runner.js'
+import {
+  isTerminalJobStatus,
+  listJobs,
+  type JobStatusFilter,
+} from './job-store.js'
 import { probeToolBinary } from './probe.js'
+import { discoverWranglerMd, summarizeProjectConventions } from './protocol.js'
 import { clearSlot, listSlots } from './session-store.js'
-import type { RawWranglerConfig, WranglerConfig } from './types.js'
+import type {
+  IsolationMode,
+  JobRecord,
+  ProjectConventionsSummary,
+  RawWranglerConfig,
+  WrangleOutput,
+  WranglerConfig,
+} from './types.js'
 import { resolveWorkdir } from './workdir.js'
+import { cleanupWorktree, diffWorktree, listWorktrees } from './worktree.js'
 import { executeWrangle } from './wrangler.js'
 
 const SERVER_NAME = 'agent-wrangler'
@@ -74,6 +89,67 @@ function makeTextResult(
     ...(options?.isError ? { isError: true } : {}),
     ...(options?.structuredContent ? { structuredContent: options.structuredContent } : {}),
   }
+}
+
+const WRANGLE_AGENT_ALLOWED_ARGS = new Set([
+  'role',
+  'workdir',
+  'prompt',
+  'resume',
+  'resetSession',
+  'isolation',
+  'worktreeName',
+  'baseRef',
+  'keepWorktree',
+])
+const WRANGLE_LIST_ROLES_ALLOWED_ARGS = new Set(['workdir'])
+const WRANGLE_CHECK_ALLOWED_ARGS = new Set<string>()
+const WRANGLE_RESET_SLOT_ALLOWED_ARGS = new Set(['workdir', 'sessionSlot'])
+const WRANGLE_WORKTREE_ALLOWED_ARGS = new Set([
+  'workdir',
+  'action',
+  'worktreeName',
+  'force',
+  'deleteBranch',
+  'maxDiffChars',
+])
+const WRANGLE_JOB_ALLOWED_ARGS = new Set([
+  'action',
+  'workdir',
+  'jobId',
+  'role',
+  'prompt',
+  'resume',
+  'resetSession',
+  'isolation',
+  'worktreeName',
+  'baseRef',
+  'keepWorktree',
+  'waitMs',
+  'statusFilter',
+])
+
+function findUnknownArgs(args: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  return Object.keys(args).filter((k) => !allowed.has(k) && args[k] !== undefined)
+}
+
+function formatJobCollectHeader(job: JobRecord): string {
+  const outputLike: WrangleOutput = {
+    output: job.summary ?? '',
+    tool: job.tool,
+    role: job.role,
+    access: job.access,
+    sessionSlot: job.sessionSlot,
+    sessionId: job.sessionId ?? '',
+    reusedSession: job.reusedSession ?? false,
+    resumeFallback: job.resumeFallback ?? false,
+    truncated: job.truncated ?? false,
+    durationMs: job.durationMs ?? 0,
+    ...(job.verification ? { verification: job.verification } : {}),
+    ...(job.reportPath ? { reportPath: job.reportPath } : {}),
+  }
+  const baseHeader = formatHeader(outputLike)
+  return baseHeader.replace(/^\[wrangle /, `[wrangle jobId=${job.jobId} `)
 }
 
 export interface CreateMcpServerOptions {
@@ -211,6 +287,27 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
               type: 'boolean',
               description: 'Force a fresh session and overwrite the current slot',
             },
+            isolation: {
+              type: 'string',
+              enum: ['none', 'worktree'],
+              description:
+                'Execution isolation mode: "none" (default, runs in workdir) or "worktree" (runs in an isolated git worktree under .agent-wrangler/worktrees/)',
+            },
+            worktreeName: {
+              type: 'string',
+              description:
+                'Optional managed worktree name (only valid when isolation="worktree"; defaults to slot-<sessionSlot>)',
+            },
+            baseRef: {
+              type: 'string',
+              description:
+                'Git ref (branch, tag, or commit) to branch a new worktree from (default "HEAD"; only valid when isolation="worktree")',
+            },
+            keepWorktree: {
+              type: 'boolean',
+              description:
+                'Retain the managed worktree on disk after completion (default true; only valid when isolation="worktree")',
+            },
           },
           required: ['role', 'workdir', 'prompt'],
           additionalProperties: false,
@@ -219,14 +316,14 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
       {
         name: 'wrangle_list_roles',
         description:
-          'Return the active agent-wrangler config path, configured tools, roles, session slots, and permissions; optionally pass workdir to inspect saved slots for a project.',
+          'Return the active agent-wrangler config path, configured tools, roles, session slots, and permissions; optionally pass workdir to inspect saved slots and discovered WRANGLER.md project conventions.',
         inputSchema: {
           type: 'object',
           properties: {
             workdir: {
               type: 'string',
               description:
-                'Optional absolute project directory path (within security.allowedRoots) to inspect saved session slots',
+                'Optional absolute project directory path (within security.allowedRoots) to inspect saved session slots and WRANGLER.md conventions',
             },
           },
           additionalProperties: false,
@@ -263,6 +360,113 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
           additionalProperties: false,
         },
       },
+      {
+        name: 'wrangle_worktree',
+        description:
+          'List, inspect diffs, or safely clean up managed git worktrees under .agent-wrangler/worktrees/ within security.allowedRoots.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            workdir: {
+              type: 'string',
+              description: 'Absolute project directory path within security.allowedRoots',
+            },
+            action: {
+              type: 'string',
+              enum: ['list', 'diff', 'cleanup'],
+            },
+            worktreeName: {
+              type: 'string',
+              description: 'Managed worktree name (required for diff and cleanup)',
+            },
+            force: {
+              type: 'boolean',
+              description:
+                'Force removal of dirty worktree or unmerged branch (cleanup only, default false)',
+            },
+            deleteBranch: {
+              type: 'boolean',
+              description: 'Delete associated wrangler/<name> branch on cleanup (default true)',
+            },
+            maxDiffChars: {
+              type: 'integer',
+              minimum: 200,
+              description: 'Optional max characters for diff output (default 20000)',
+            },
+          },
+          required: ['workdir', 'action'],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: 'wrangle_job',
+        description:
+          'Start, inspect, collect, cancel, or list daemonless async worker jobs (short-lived detached per-job wrappers with optional auto-isolated git worktrees).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              enum: ['start', 'status', 'collect', 'cancel', 'list'],
+            },
+            workdir: {
+              type: 'string',
+              description: 'Absolute project directory path within security.allowedRoots',
+            },
+            jobId: {
+              type: 'string',
+              description: 'Job ID (required for status, collect, cancel)',
+            },
+            role: roleSchema,
+            prompt: {
+              type: 'string',
+              description: 'Self-contained instructions (required for start)',
+            },
+            resume: {
+              type: 'boolean',
+              description: 'Attempt to resume the existing slot session (start only)',
+            },
+            resetSession: {
+              type: 'boolean',
+              description: 'Force a fresh session and overwrite the current slot (start only)',
+            },
+            isolation: {
+              type: 'string',
+              enum: ['none', 'worktree'],
+              description:
+                'Execution isolation mode (start only; worktree auto-allocates job-<shortId> when worktreeName is omitted)',
+            },
+            worktreeName: {
+              type: 'string',
+              description: 'Optional managed worktree name (start only, when isolation="worktree")',
+            },
+            baseRef: {
+              type: 'string',
+              description:
+                'Git ref to branch a new worktree from (start only, when isolation="worktree")',
+            },
+            keepWorktree: {
+              type: 'boolean',
+              description:
+                'Retain managed worktree on disk after completion (start only, default true)',
+            },
+            waitMs: {
+              type: 'integer',
+              minimum: 0,
+              maximum: 60000,
+              description:
+                'Optional short wait window in ms for status/collect before returning current state (default 0)',
+            },
+            statusFilter: {
+              type: 'string',
+              enum: ['all', 'active', 'terminal'],
+              description: 'Optional filter for list (default all)',
+            },
+          },
+          required: ['action', 'workdir'],
+          additionalProperties: false,
+        },
+      },
     ]
 
     return { tools }
@@ -286,11 +490,15 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
     try {
       switch (name) {
         case 'wrangle_agent': {
+          const unknown = findUnknownArgs(args, WRANGLE_AGENT_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(`Unknown argument(s) for wrangle_agent: ${unknown.join(', ')}.`, {
+              isError: true,
+            })
+          }
           const role = typeof args.role === 'string' ? args.role : ''
           const workdir = typeof args.workdir === 'string' ? args.workdir : ''
           const prompt = typeof args.prompt === 'string' ? args.prompt : ''
-          const resume = typeof args.resume === 'boolean' ? args.resume : undefined
-          const resetSession = typeof args.resetSession === 'boolean' ? args.resetSession : undefined
 
           if (!role || !workdir || !prompt) {
             return makeTextResult(
@@ -299,9 +507,55 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
             )
           }
 
+          if (args.resume !== undefined && typeof args.resume !== 'boolean') {
+            return makeTextResult('Invalid argument: resume must be a boolean.', { isError: true })
+          }
+          if (args.resetSession !== undefined && typeof args.resetSession !== 'boolean') {
+            return makeTextResult('Invalid argument: resetSession must be a boolean.', {
+              isError: true,
+            })
+          }
+          if (args.isolation !== undefined && typeof args.isolation !== 'string') {
+            return makeTextResult('Invalid argument: isolation must be "none" or "worktree".', {
+              isError: true,
+            })
+          }
+          if (args.worktreeName !== undefined && typeof args.worktreeName !== 'string') {
+            return makeTextResult('Invalid argument: worktreeName must be a string.', {
+              isError: true,
+            })
+          }
+          if (args.baseRef !== undefined && typeof args.baseRef !== 'string') {
+            return makeTextResult('Invalid argument: baseRef must be a string.', {
+              isError: true,
+            })
+          }
+          if (args.keepWorktree !== undefined && typeof args.keepWorktree !== 'boolean') {
+            return makeTextResult('Invalid argument: keepWorktree must be a boolean.', {
+              isError: true,
+            })
+          }
+
+          const resume = args.resume as boolean | undefined
+          const resetSession = args.resetSession as boolean | undefined
+          const isolation = args.isolation as IsolationMode | undefined
+          const worktreeName = args.worktreeName as string | undefined
+          const baseRef = args.baseRef as string | undefined
+          const keepWorktree = args.keepWorktree as boolean | undefined
+
           const res = await executeWrangle(
             config,
-            { role, workdir, prompt, resume, resetSession },
+            {
+              role,
+              workdir,
+              prompt,
+              resume,
+              resetSession,
+              isolation,
+              worktreeName,
+              baseRef,
+              keepWorktree,
+            },
             extra.signal,
           )
           return makeTextResult(`${formatHeader(res)}\n\n${res.output}`, {
@@ -310,6 +564,16 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
         }
 
         case 'wrangle_list_roles': {
+          const unknown = findUnknownArgs(args, WRANGLE_LIST_ROLES_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(
+              `Unknown argument(s) for wrangle_list_roles: ${unknown.join(', ')}.`,
+              { isError: true },
+            )
+          }
+          if (args.workdir !== undefined && typeof args.workdir !== 'string') {
+            return makeTextResult('Invalid argument: workdir must be a string.', { isError: true })
+          }
           const workdirArg = typeof args.workdir === 'string' ? args.workdir.trim() : ''
           let slotInfo:
             | {
@@ -319,26 +583,37 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
                 corruptedRecovered: boolean
               }
             | undefined
+          let projectConventions: ProjectConventionsSummary | undefined
+          const protocolWarnings: string[] = []
 
           if (workdirArg) {
             const canonicalWorkdir = await resolveWorkdir(
               workdirArg,
               config.security.canonicalAllowedRoots,
             )
-            const listed = await listSlots(canonicalWorkdir)
+            const listed = await listSlots(canonicalWorkdir, config.security.canonicalAllowedRoots)
             slotInfo = {
               workdir: canonicalWorkdir,
               stateDirName: listed.stateDirName,
               slots: listed.slots,
               corruptedRecovered: listed.corruptedRecovered,
             }
+            const doc = await discoverWranglerMd(
+              canonicalWorkdir,
+              config.security.canonicalAllowedRoots,
+              { warnings: protocolWarnings },
+            )
+            projectConventions = summarizeProjectConventions(
+              doc,
+              config.defaults.maxWranglerMdChars,
+            )
           }
 
           const payload: Record<string, unknown> = {
             configPath: state.configPath,
             allowedRoots: config.security.allowedRoots,
             defaults: config.defaults,
-            warnings: state.warnings,
+            warnings: [...state.warnings, ...protocolWarnings],
             tools: config.tools.map((t) => ({
               name: t.name,
               command: t.command,
@@ -348,6 +623,7 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
             })),
             roles: config.roles,
             ...(slotInfo ? { workdirSlots: slotInfo } : {}),
+            ...(projectConventions ? { projectConventions } : {}),
           }
 
           return makeTextResult(JSON.stringify(payload, null, 2), {
@@ -356,6 +632,12 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
         }
 
         case 'wrangle_check': {
+          const unknown = findUnknownArgs(args, WRANGLE_CHECK_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(`Unknown argument(s) for wrangle_check: ${unknown.join(', ')}.`, {
+              isError: true,
+            })
+          }
           const toolResults = await Promise.all(
             config.tools.map(async (tool) => {
               const probe = await probeToolBinary(tool, extra.signal)
@@ -375,6 +657,13 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
         }
 
         case 'wrangle_reset_slot': {
+          const unknown = findUnknownArgs(args, WRANGLE_RESET_SLOT_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(
+              `Unknown argument(s) for wrangle_reset_slot: ${unknown.join(', ')}.`,
+              { isError: true },
+            )
+          }
           const workdirArg = typeof args.workdir === 'string' ? args.workdir : ''
           const sessionSlot = typeof args.sessionSlot === 'string' ? args.sessionSlot.trim() : ''
           if (!workdirArg || !sessionSlot) {
@@ -387,12 +676,428 @@ export function createWranglerMcpServer(options: CreateMcpServerOptions = {}): S
             workdirArg,
             config.security.canonicalAllowedRoots,
           )
-          const cleared = await clearSlot(canonicalWorkdir, sessionSlot, extra.signal)
+          const cleared = await clearSlot(
+            canonicalWorkdir,
+            sessionSlot,
+            extra.signal,
+            config.security.canonicalAllowedRoots,
+          )
           const payload: Record<string, unknown> = {
             workdir: canonicalWorkdir,
             sessionSlot,
+            resolvedSlotKey: cleared.resolvedSlotKey,
             cleared: cleared.cleared,
             stateDirName: cleared.stateDirName,
+          }
+          return makeTextResult(JSON.stringify(payload, null, 2), {
+            structuredContent: payload,
+          })
+        }
+
+        case 'wrangle_worktree': {
+          const unknown = findUnknownArgs(args, WRANGLE_WORKTREE_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(
+              `Unknown argument(s) for wrangle_worktree: ${unknown.join(', ')}.`,
+              { isError: true },
+            )
+          }
+          const workdirArg = typeof args.workdir === 'string' ? args.workdir : ''
+          const action = typeof args.action === 'string' ? args.action : ''
+          if (!workdirArg || !action) {
+            return makeTextResult(
+              'Missing required arguments: workdir and action ("list" | "diff" | "cleanup") are required.',
+              { isError: true },
+            )
+          }
+
+          if (action === 'list') {
+            const bad = (['worktreeName', 'force', 'deleteBranch', 'maxDiffChars'] as const).filter(
+              (f) => args[f] !== undefined,
+            )
+            if (bad.length > 0) {
+              return makeTextResult(
+                `Parameter(s) ${bad.join(', ')} are not valid for action="list".`,
+                { isError: true },
+              )
+            }
+            const items = await listWorktrees(
+              workdirArg,
+              config.security.canonicalAllowedRoots,
+              extra.signal,
+            )
+            const payload: Record<string, unknown> = { worktrees: items }
+            return makeTextResult(JSON.stringify(payload, null, 2), {
+              structuredContent: payload,
+            })
+          }
+
+          if (action === 'diff') {
+            const bad = (['force', 'deleteBranch'] as const).filter((f) => args[f] !== undefined)
+            if (bad.length > 0) {
+              return makeTextResult(
+                `Parameter(s) ${bad.join(', ')} are only valid for action="cleanup" (got action="diff").`,
+                { isError: true },
+              )
+            }
+            const worktreeName = typeof args.worktreeName === 'string' ? args.worktreeName : ''
+            if (!worktreeName) {
+              return makeTextResult(
+                'Missing required argument: worktreeName is required for action="diff".',
+                { isError: true },
+              )
+            }
+            if (args.maxDiffChars !== undefined && typeof args.maxDiffChars !== 'number') {
+              return makeTextResult('Invalid argument: maxDiffChars must be an integer >= 200.', {
+                isError: true,
+              })
+            }
+            const result = await diffWorktree(
+              workdirArg,
+              config.security.canonicalAllowedRoots,
+              worktreeName,
+              {
+                maxDiffChars: args.maxDiffChars as number | undefined,
+                signal: extra.signal,
+              },
+            )
+            return makeTextResult(JSON.stringify(result, null, 2), {
+              structuredContent: result as unknown as Record<string, unknown>,
+            })
+          }
+
+          if (action === 'cleanup') {
+            if (args.maxDiffChars !== undefined) {
+              return makeTextResult(
+                'Parameter maxDiffChars is only valid for action="diff" (got action="cleanup").',
+                { isError: true },
+              )
+            }
+            const worktreeName = typeof args.worktreeName === 'string' ? args.worktreeName : ''
+            if (!worktreeName) {
+              return makeTextResult(
+                'Missing required argument: worktreeName is required for action="cleanup".',
+                { isError: true },
+              )
+            }
+            if (args.force !== undefined && typeof args.force !== 'boolean') {
+              return makeTextResult('Invalid argument: force must be a boolean.', {
+                isError: true,
+              })
+            }
+            if (args.deleteBranch !== undefined && typeof args.deleteBranch !== 'boolean') {
+              return makeTextResult('Invalid argument: deleteBranch must be a boolean.', {
+                isError: true,
+              })
+            }
+            const result = await cleanupWorktree(
+              workdirArg,
+              config.security.canonicalAllowedRoots,
+              worktreeName,
+              {
+                force: args.force as boolean | undefined,
+                deleteBranch: args.deleteBranch as boolean | undefined,
+                signal: extra.signal,
+              },
+            )
+            return makeTextResult(JSON.stringify(result, null, 2), {
+              structuredContent: result as unknown as Record<string, unknown>,
+            })
+          }
+
+          return makeTextResult(
+            `Invalid action "${action}". Expected one of: list, diff, cleanup.`,
+            { isError: true },
+          )
+        }
+
+        case 'wrangle_job': {
+          const unknown = findUnknownArgs(args, WRANGLE_JOB_ALLOWED_ARGS)
+          if (unknown.length > 0) {
+            return makeTextResult(`Unknown argument(s) for wrangle_job: ${unknown.join(', ')}.`, {
+              isError: true,
+            })
+          }
+          const action = typeof args.action === 'string' ? args.action : ''
+          const workdirArg = typeof args.workdir === 'string' ? args.workdir : ''
+          if (!action || !workdirArg) {
+            return makeTextResult(
+              'Missing required arguments: action ("start" | "status" | "collect" | "cancel" | "list") and workdir are required.',
+              { isError: true },
+            )
+          }
+
+          if (!['start', 'status', 'collect', 'cancel', 'list'].includes(action)) {
+            return makeTextResult(
+              `Invalid action "${action}". Expected one of: start, status, collect, cancel, list.`,
+              { isError: true },
+            )
+          }
+
+          const startOnlyFields = [
+            'role',
+            'prompt',
+            'resume',
+            'resetSession',
+            'isolation',
+            'worktreeName',
+            'baseRef',
+            'keepWorktree',
+          ] as const
+
+          if (action !== 'start') {
+            const bad = startOnlyFields.filter((f) => args[f] !== undefined)
+            if (bad.length > 0) {
+              return makeTextResult(
+                `Parameter(s) ${bad.join(', ')} are only valid for action="start" (got action="${action}").`,
+                { isError: true },
+              )
+            }
+          }
+
+          if ((action === 'start' || action === 'list') && args.jobId !== undefined) {
+            return makeTextResult(
+              `Parameter jobId is not valid for action="${action}".`,
+              { isError: true },
+            )
+          }
+
+          if ((action === 'status' || action === 'collect' || action === 'cancel')) {
+            if (typeof args.jobId !== 'string' || args.jobId.trim().length === 0) {
+              return makeTextResult(
+                `Missing required argument: jobId must be a non-empty string for action="${action}".`,
+                { isError: true },
+              )
+            }
+          }
+
+          if (action !== 'status' && action !== 'collect' && args.waitMs !== undefined) {
+            return makeTextResult(
+              `Parameter waitMs is only valid for action="status" or action="collect" (got action="${action}").`,
+              { isError: true },
+            )
+          }
+          if (args.waitMs !== undefined) {
+            if (
+              typeof args.waitMs !== 'number' ||
+              !Number.isInteger(args.waitMs) ||
+              args.waitMs < 0 ||
+              args.waitMs > 60_000
+            ) {
+              return makeTextResult(
+                'Invalid argument: waitMs must be an integer between 0 and 60000.',
+                { isError: true },
+              )
+            }
+          }
+
+          if (action !== 'list' && args.statusFilter !== undefined) {
+            return makeTextResult(
+              `Parameter statusFilter is only valid for action="list" (got action="${action}").`,
+              { isError: true },
+            )
+          }
+          if (args.statusFilter !== undefined) {
+            if (
+              args.statusFilter !== 'all' &&
+              args.statusFilter !== 'active' &&
+              args.statusFilter !== 'terminal'
+            ) {
+              return makeTextResult(
+                'Invalid argument: statusFilter must be "all", "active", or "terminal".',
+                { isError: true },
+              )
+            }
+          }
+
+          if (action === 'start') {
+            const role = typeof args.role === 'string' ? args.role : ''
+            const prompt = typeof args.prompt === 'string' ? args.prompt : ''
+            if (!role || !prompt) {
+              return makeTextResult(
+                'Missing required arguments for action="start": role and prompt must be non-empty strings.',
+                { isError: true },
+              )
+            }
+            if (args.resume !== undefined && typeof args.resume !== 'boolean') {
+              return makeTextResult('Invalid argument: resume must be a boolean.', { isError: true })
+            }
+            if (args.resetSession !== undefined && typeof args.resetSession !== 'boolean') {
+              return makeTextResult('Invalid argument: resetSession must be a boolean.', {
+                isError: true,
+              })
+            }
+            if (args.isolation !== undefined && typeof args.isolation !== 'string') {
+              return makeTextResult(
+                'Invalid argument: isolation must be "none" or "worktree".',
+                { isError: true },
+              )
+            }
+            if (args.worktreeName !== undefined && typeof args.worktreeName !== 'string') {
+              return makeTextResult('Invalid argument: worktreeName must be a string.', {
+                isError: true,
+              })
+            }
+            if (args.baseRef !== undefined && typeof args.baseRef !== 'string') {
+              return makeTextResult('Invalid argument: baseRef must be a string.', {
+                isError: true,
+              })
+            }
+            if (args.keepWorktree !== undefined && typeof args.keepWorktree !== 'boolean') {
+              return makeTextResult('Invalid argument: keepWorktree must be a boolean.', {
+                isError: true,
+              })
+            }
+
+            const started = await startJob(
+              config,
+              {
+                role,
+                workdir: workdirArg,
+                prompt,
+                resume: args.resume as boolean | undefined,
+                resetSession: args.resetSession as boolean | undefined,
+                isolation: args.isolation as IsolationMode | undefined,
+                worktreeName: args.worktreeName as string | undefined,
+                baseRef: args.baseRef as string | undefined,
+                keepWorktree: args.keepWorktree as boolean | undefined,
+              },
+              {
+                configPath: state.configPath,
+                signal: extra.signal,
+              },
+            )
+            const payload: Record<string, unknown> = {
+              jobId: started.jobId,
+              status: started.status,
+              ...(started.worktreeName ? { worktreeName: started.worktreeName } : {}),
+              ...(started.branch ? { branch: started.branch } : {}),
+              logPath: started.logPath,
+              job: started.job,
+            }
+            return makeTextResult(JSON.stringify(payload, null, 2), {
+              structuredContent: payload,
+            })
+          }
+
+          const allowedRoots = config.security.canonicalAllowedRoots
+          const canonicalWorkdir = await resolveWorkdir(workdirArg, allowedRoots)
+
+          if (action === 'list') {
+            const statusFilter = (args.statusFilter as JobStatusFilter | undefined) ?? 'all'
+            const listed = await listJobs(canonicalWorkdir, allowedRoots, {
+              statusFilter,
+              reconcile: true,
+              signal: extra.signal,
+            })
+            const payload: Record<string, unknown> = {
+              workdir: canonicalWorkdir,
+              statusFilter,
+              jobs: listed.jobs,
+            }
+            return makeTextResult(JSON.stringify(payload, null, 2), {
+              structuredContent: payload,
+            })
+          }
+
+          const jobId = (args.jobId as string).trim()
+
+          if (action === 'status') {
+            const waitMs = (args.waitMs as number | undefined) ?? 0
+            const job = await waitForJob(canonicalWorkdir, allowedRoots, jobId, {
+              timeoutMs: waitMs,
+              signal: extra.signal,
+            })
+            if (!job) {
+              return makeTextResult(
+                `Job "${jobId}" not found for workdir "${canonicalWorkdir}".`,
+                { isError: true },
+              )
+            }
+            const payload: Record<string, unknown> = { job }
+            return makeTextResult(JSON.stringify(payload, null, 2), {
+              structuredContent: payload,
+            })
+          }
+
+          if (action === 'collect') {
+            const waitMs = (args.waitMs as number | undefined) ?? 0
+            const job = await waitForJob(canonicalWorkdir, allowedRoots, jobId, {
+              timeoutMs: waitMs,
+              signal: extra.signal,
+            })
+            if (!job) {
+              return makeTextResult(
+                `Job "${jobId}" not found for workdir "${canonicalWorkdir}".`,
+                { isError: true },
+              )
+            }
+
+            if (!isTerminalJobStatus(job.status)) {
+              const payload: Record<string, unknown> = { ready: false, job }
+              return makeTextResult(JSON.stringify(payload, null, 2), {
+                structuredContent: payload,
+              })
+            }
+
+            if (job.status === 'succeeded') {
+              const header = formatJobCollectHeader(job)
+              const body = job.summary ?? ''
+              const payload: Record<string, unknown> = {
+                ready: true,
+                jobId: job.jobId,
+                status: job.status,
+                role: job.role,
+                tool: job.tool,
+                access: job.access,
+                sessionSlot: job.sessionSlot,
+                sessionId: job.sessionId ?? '',
+                reusedSession: job.reusedSession ?? false,
+                resumeFallback: job.resumeFallback ?? false,
+                truncated: job.truncated ?? false,
+                durationMs: job.durationMs ?? 0,
+                ...(job.reportPath ? { reportPath: job.reportPath } : {}),
+                ...(job.verification ? { verification: job.verification } : {}),
+                summary: body,
+                job,
+              }
+              return makeTextResult(`${header}\n\n${body}`, {
+                structuredContent: payload,
+              })
+            }
+
+            // failed / timed_out / cancelled
+            const errorPayload: Record<string, unknown> = {
+              ready: true,
+              jobId: job.jobId,
+              status: job.status,
+              error: job.error ?? `Job ended with status "${job.status}"`,
+              logPath: job.logPath,
+              ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
+              ...(job.verification ? { verification: job.verification } : {}),
+              job,
+            }
+            const lines = [
+              `[wrangle-job jobId=${job.jobId} status=${job.status} role=${job.role} tool=${job.tool}]`,
+              `Error: ${errorPayload.error as string}`,
+              `Log: ${job.logPath}`,
+            ]
+            if (job.verification) {
+              lines.push(
+                `Worktree: ${job.verification.worktreeName ?? '(none)'} (changed=${job.verification.changedFilesCount}, untracked=${job.verification.untrackedFilesCount})`,
+              )
+            }
+            return makeTextResult(lines.join('\n'), {
+              isError: true,
+              structuredContent: errorPayload,
+            })
+          }
+
+          // cancel
+          const cancelled = await cancelJob(canonicalWorkdir, allowedRoots, jobId, extra.signal)
+          const payload: Record<string, unknown> = {
+            job: cancelled.job,
+            alreadyTerminal: cancelled.alreadyTerminal,
           }
           return makeTextResult(JSON.stringify(payload, null, 2), {
             structuredContent: payload,

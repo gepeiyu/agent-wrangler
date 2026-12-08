@@ -4,6 +4,42 @@ All notable changes to `agent-wrangler` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.5.0] - 2026-12-08
+
+### Added
+- **Project Bootstrap, Ecosystem Presets, Local Metrics & Release Automation (`SPEC-004`)**:
+  - Added `agent-wrangler init --project [--workdir <dir>] [--force]` (`src/bootstrap.ts`) to idempotently scaffold `.agent-wrangler/`, a starter `WRANGLER.md` conventions file, and `.gitignore` entry without touching global `~/.agent-wrangler/config.json` (`REQ-OPS-01`).
+  - Added first-class **Gemini CLI (`gemini`)** preset (`gemini -p --output-format json`, `--resume`, `full: --approval-mode yolo`, `safe: --approval-mode auto_edit`, `readonly: --approval-mode plan`), default `gemini_exec` role, and host integration (`agent-wrangler setup gemini` merging `~/.gemini/settings.json` + installing `.gemini/skills/agent-wrangler/SKILL.md`) (`REQ-OPS-02`).
+  - Added built-in **`agy_exec`** write role for Antigravity (`antigravity`, slot `agy_exec`, `access: "write"`) alongside readonly `planning`/`review` so external hosts can delegate UI/UX design, frontend implementation, and multi-file edits directly to `agy`.
+  - Added first-class **OpenCode (`opencode`)** host integration (`agent-wrangler setup opencode` and `agent-wrangler mcp-config --format opencode`), safely merging `~/.config/opencode/opencode.json` (or `./opencode.json`) with OpenCode's native `mcp` schema (`type: "local"`, `command[]`, `environment`), raising `timeout` / `experimental.mcp_timeout` to `600000` ms, and installing skills to `.agents/skills` (wiring `skills.paths` at project scope to avoid `.opencode/` plugin bootstrap overhead).
+  - Added top-level `changedFilesCount` metric on terminal `JobRecord` entries and on-demand `summarizeJobMetrics` (`medianDurationMs`, `totalDurationMs`, and per-status counts) to `agent-wrangler jobs list` (`REQ-OPS-03`).
+  - Added tag-triggered `.github/workflows/release.yml` and `scripts/verify-release.mjs` enforcing tag-to-`package.json` parity, `INV-07` single runtime dependency check, Ubuntu + Windows Node 20/22 CI matrix, `npm pack --dry-run` tarball verification, npm provenance publishing, and GitHub Release creation (`REQ-OPS-04`).
+  - Consolidated `config.schema.json` across all `v0.5.0` fields with `additionalProperties: false` and verified 100% backward compatibility with `v0.4.0` configs (`REQ-REL-01`).
+  - Synced `skills/agent-wrangler/SKILL.md` (all 6 MCP tools including `wrangle_job`), `README.md`, `README.zh-CN.md`, `ROADMAP.md`, and `specs/` to 1:1 parity with `v0.5.0` (`REQ-REL-02`).
+- **Lightweight Git Worktree Isolation & Verification Summaries (`SPEC-001`)**:
+  - Added `src/worktree.ts` wrapping native `git worktree` (`shell: false`) under `<repo>/.agent-wrangler/worktrees/` with slot-bound default reuse (`slot-<sessionSlot>`) and explicit `worktreeName` isolation, without silent auto-commit or auto-merge.
+  - Added `wrangle_worktree` MCP tool (`list`, `diff`, `cleanup`) and `agent-wrangler worktree <list|diff|cleanup>` CLI parity, plus standardized `verification` metadata (`changedFilesCount`, `untrackedFilesCount`, `commitsAhead`, `diffStat`, `mainWorktreeDirty`).
+- **Cross-Process File Locking & Daemonless Async Parallel Jobs (`SPEC-003`)**:
+  - Added zero-dependency cross-process advisory file locking (`src/file-lock.ts`) under `.agent-wrangler/locks/` using atomic `wx` file creation, PID/token metadata, jittered abortable backoff, dead-PID and stale-age reclamation, and owner-token verification on release (`REQ-JOB-01`).
+  - Upgraded `src/session-store.ts` (`commitSlot`, `clearWorktreeSlots`, `withSlotLock`) and `src/worktree.ts` metadata persistence (`worktrees.json`) to use cross-process file locks alongside in-process ordering, and exposed `getInProcessActiveCount` for workdir concurrency accounting.
+  - Added file-backed async job ledger (`src/job-store.ts`) persisting `.agent-wrangler/jobs/<jobId>.json` atomically with immutable terminal states (`succeeded`, `failed`, `timed_out`, `cancelled`), private `0o600` `.prompt` handoff files, `.cancel` markers, on-demand PID liveness & crash reconciliation (`REQ-JOB-02`, `REQ-JOB-04`), and safe `pruneJobs`.
+  - Added numeric-PID process tree termination `killPidTree(pid)` and `onSpawn` callback hook in `src/process.ts` / `src/run-tool.ts` / `src/wrangler.ts` (`REQ-JOB-03`, `REQ-JOB-04`).
+  - Implemented short-lived per-job detached runner (`src/job-runner.ts` + internal `cli.js __job-runner`) with `shell: false`, automatic per-job worktree allocation (`job-<shortId>`) when `isolation: "worktree"` has no explicit `worktreeName` (`REQ-JOB-05`), `timeoutMs` enforcement, `resumeFailed` fallback, report persistence, and immediate exit upon completion (`INV-03`).
+  - Exposed consolidated MCP Tool #6 `wrangle_job` (`action: "start" | "status" | "collect" | "cancel" | "list"`) keeping the total MCP surface capped at **6 tools** (`INV-06`), with strict action-specific parameter validation and full CLI parity via `agent-wrangler run --async` and `agent-wrangler jobs <list|show|wait|cancel|prune>` (`REQ-JOB-06`).
+  - Added optional `defaults.jobRetentionHours` (default `168`) to config validation and `config.schema.json` (100% backward compatible with `v0.4.0` configs).
+- **Markdown Orchestration Protocol (`SPEC-002`)**:
+  - Added project-level read-only `WRANGLER.md` discovery (`discoverWranglerMd`) with strict 4-level precedence (`.agent-wrangler/WRANGLER.md` and `WRANGLER.md` in `workdir`, then canonical Git `repoRoot` inside `security.allowedRoots`) and `realpath` symlink escape protection (`INV-02` / `INV-04`).
+  - Surfaced `projectConventions` (`found`, `path`, `chars`, `truncatedForInjection`, bounded `preview <= 1500` chars) from `wrangle_list_roles(workdir)`.
+  - Added bounded first-turn `WRANGLER.md` prompt injection on fresh sessions and `resumeFailed` fallbacks (skipped on resumed sessions to avoid repeated token burn), configurable via `defaults.injectWranglerMd` (default `true`) and `defaults.maxWranglerMdChars` (default `4000`).
+  - Added always-persisted, un-truncated Markdown worker reports written atomically to `.agent-wrangler/reports/<YYYYMMDD-HHMMSS>-<role>-<hex>.md` with YAML 1.2 frontmatter, `## Verification Summary`, and full `## Worker Output` (without persisting raw `prompt` text).
+  - Exposed `reportPath` and `wranglerMdInjected` in `WrangleOutput` / MCP `structuredContent` and `report=<relativeOrBasename>` in `formatHeader`.
+  - Upgraded `skills/agent-wrangler/SKILL.md` to cover the full Discover -> Isolate -> Verify -> Iterate/Clean Up orchestration lifecycle.
+
+### Changed
+- **Tighter Default Inline Summary Length (`defaults.maxSummaryChars`)**: Introduced optional `defaults.maxSummaryChars` (default `4000`, `>= 200`, capped by `defaults.maxOutputChars`), which intentionally shortens the default inline response returned by `wrangle_agent` compared to `v0.4.0` (`20000`) while guaranteeing zero data loss via the always-persisted `reportPath` and deterministic head+tail (`~65% / ~35%`) excerpt. Users who prefer the previous inline size can set `"maxSummaryChars": 20000` under `defaults` in `config.json`.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

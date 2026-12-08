@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { access, readFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import path from 'node:path'
+import { isPidAlive } from './file-lock.js'
 import { ToolRunError } from './types.js'
 
 export const MAX_STDOUT_BYTES = 10 * 1024 * 1024 // 10 MB
@@ -208,16 +209,29 @@ export async function killProcessTree(child: ChildProcess): Promise<void> {
   if (!pid || child.exitCode !== null || child.killed) return
 
   if (process.platform === 'win32') {
+    let taskkillOk = false
     try {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
+        shell: false,
       })
+      taskkillOk = !res.error && res.status === 0
     } catch {
+      taskkillOk = false
+    }
+    if (!taskkillOk || isPidAlive(pid)) {
       try {
         child.kill('SIGKILL')
       } catch {
-        // Already exited.
+        // Fallback to direct PID termination below.
+      }
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {
+          // Already exited or inaccessible.
+        }
       }
     }
     return
@@ -261,6 +275,72 @@ export async function killProcessTree(child: ChildProcess): Promise<void> {
   })
 }
 
+/**
+ * Terminate a process tree purely from its numeric PID (REQ-JOB-04).
+ * - Windows: `taskkill /PID <pid> /T /F` (with `shell: false`, fallback to `process.kill(pid, 'SIGKILL')`)
+ * - POSIX: `process.kill(-pid, 'SIGTERM')` (fallback `process.kill(pid, 'SIGTERM')`) -> grace -> `SIGKILL`
+ */
+export async function killPidTree(
+  pid: number,
+  graceMs: number = POSIX_KILL_GRACE_MS,
+): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) return
+  if (!isPidAlive(pid)) return
+
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        shell: false,
+      })
+    } catch {
+      // Fall through to direct kill fallback below.
+    }
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // Already exited or inaccessible.
+      }
+    }
+    return
+  }
+
+  let signaledGroup = false
+  try {
+    process.kill(-pid, 'SIGTERM')
+    signaledGroup = true
+  } catch {
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      return
+    }
+  }
+
+  const deadline = Date.now() + Math.max(0, graceMs)
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return
+    await new Promise((r) => setTimeout(r, 50))
+  }
+
+  if (!isPidAlive(pid)) return
+  if (signaledGroup) {
+    try {
+      process.kill(-pid, 'SIGKILL')
+      return
+    } catch {
+      // Fallback to direct PID SIGKILL.
+    }
+  }
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    // Already exited.
+  }
+}
+
 export interface SpawnCliOptions {
   toolName: string
   command: string
@@ -270,6 +350,7 @@ export interface SpawnCliOptions {
   stdin?: string
   timeoutMs: number
   signal?: AbortSignal
+  onSpawn?: (pid: number) => void
 }
 
 export interface SpawnCliOutcome {
@@ -309,6 +390,14 @@ export async function spawnCli(options: SpawnCliOptions): Promise<SpawnCliOutcom
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
+
+    if (typeof child.pid === 'number' && options.onSpawn) {
+      try {
+        options.onSpawn(child.pid)
+      } catch {
+        // Never allow observer errors to break subprocess tracking.
+      }
+    }
 
     const stdoutChunks: Buffer[] = []
     let stdoutBytes = 0

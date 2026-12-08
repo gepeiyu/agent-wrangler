@@ -1,22 +1,47 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { HostTarget } from './presets.js'
+import { atomicRenameWithRetry } from './session-store.js'
 
-export type SkillTarget = 'agents' | 'agy' | 'claude' | 'codex' | 'cursor' | 'qoder' | 'all'
+export type SkillTarget =
+  | 'agents'
+  | 'agy'
+  | 'claude'
+  | 'codex'
+  | 'cursor'
+  | 'qoder'
+  | 'gemini'
+  | 'all'
 export type InstallScope = 'user' | 'project'
 export type McpRegisterScope = 'user' | 'project' | 'local'
 export type CliMcpHost = 'agy' | 'claude' | 'codex' | 'qoder'
 
 export const SKILL_NAME = 'agent-wrangler'
 export const MCP_SERVER_NAME = 'agent-wrangler'
+export const OPENCODE_SCHEMA_URL = 'https://opencode.ai/config.json'
+export const DEFAULT_OPENCODE_MCP_TIMEOUT_MS = 600_000
 
 export interface McpServerEntry {
   command: string
   args: string[]
   env?: Record<string, string>
+}
+
+export interface OpenCodeMcpServerEntry {
+  type: 'local'
+  command: string[]
+  enabled: true
+  timeout: number
+  environment?: Record<string, string>
+}
+
+export interface UpsertOpenCodeConfigOptions {
+  serverName?: string
+  skillPath?: string
+  minExperimentalMcpTimeoutMs?: number
 }
 
 export interface McpSnippetOptions {
@@ -36,7 +61,9 @@ export interface McpRegisterCommandSpec {
 
 export interface McpConfigSnippets {
   entry: McpServerEntry
+  opencodeEntry: OpenCodeMcpServerEntry
   json: string
+  opencodeJson: string
   toml: string
   cli: Record<CliMcpHost, McpRegisterCommandSpec>
 }
@@ -74,6 +101,13 @@ export function normalizeHostTarget(input: string): HostTarget | undefined {
     case 'qoder':
     case 'qodercli':
       return 'qoder'
+    case 'gemini':
+    case 'gemini-cli':
+    case 'geminicli':
+      return 'gemini'
+    case 'opencode':
+    case 'open-code':
+      return 'opencode'
     case 'generic':
     case 'other':
     case 'mcp':
@@ -88,6 +122,8 @@ export function normalizeSkillTarget(input: string): SkillTarget | undefined {
     case 'agents':
     case 'generic':
     case 'standard':
+    case 'opencode':
+    case 'open-code':
       return 'agents'
     case 'agy':
     case 'antigravity':
@@ -103,6 +139,10 @@ export function normalizeSkillTarget(input: string): SkillTarget | undefined {
     case 'qoder':
     case 'qodercli':
       return 'qoder'
+    case 'gemini':
+    case 'gemini-cli':
+    case 'geminicli':
+      return 'gemini'
     case 'all':
       return 'all'
     default:
@@ -111,7 +151,7 @@ export function normalizeSkillTarget(input: string): SkillTarget | undefined {
 }
 
 export function hostToSkillTarget(host: HostTarget): SkillTarget {
-  return host === 'generic' ? 'agents' : host
+  return host === 'generic' || host === 'opencode' ? 'agents' : host
 }
 
 export function getBundledSkillFilePath(): string {
@@ -166,6 +206,8 @@ export function resolveSkillInstallDirs(
           return path.join(cwd, '.cursor', 'skills', SKILL_NAME)
         case 'qoder':
           return path.join(cwd, '.qoder', 'skills', SKILL_NAME)
+        case 'gemini':
+          return path.join(cwd, '.gemini', 'skills', SKILL_NAME)
       }
     }
 
@@ -182,6 +224,8 @@ export function resolveSkillInstallDirs(
         return path.join(home, '.cursor', 'skills', SKILL_NAME)
       case 'qoder':
         return path.join(home, '.qoder', 'skills', SKILL_NAME)
+      case 'gemini':
+        return path.join(home, '.gemini', 'skills', SKILL_NAME)
     }
   }
 
@@ -193,6 +237,7 @@ export function resolveSkillInstallDirs(
       'codex',
       'cursor',
       'qoder',
+      'gemini',
     ]
     return dedupePaths(targets.map((t) => singleTargetDir(t)))
   }
@@ -206,7 +251,7 @@ async function atomicWriteUtf8(filePath: string, content: string): Promise<void>
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   try {
     await writeFile(tmpPath, content, 'utf8')
-    await rename(tmpPath, filePath)
+    await atomicRenameWithRetry(tmpPath, filePath)
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => undefined)
     throw err
@@ -260,8 +305,41 @@ export function buildMcpServerEntry(options: McpSnippetOptions): McpServerEntry 
   }
 }
 
+export function buildOpenCodeMcpEntry(
+  options: McpSnippetOptions & { timeoutMs?: number },
+): OpenCodeMcpServerEntry {
+  const base = buildMcpServerEntry(options)
+  const timeout =
+    typeof options.timeoutMs === 'number' && Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_OPENCODE_MCP_TIMEOUT_MS
+  return {
+    type: 'local',
+    command: [base.command, ...base.args],
+    enabled: true,
+    timeout,
+    ...(base.env && Object.keys(base.env).length > 0 ? { environment: { ...base.env } } : {}),
+  }
+}
+
+export function renderOpenCodeConfigJson(
+  entry: OpenCodeMcpServerEntry,
+  options: { serverName?: string; skillPath?: string } = {},
+): string {
+  const serverName = options.serverName ?? MCP_SERVER_NAME
+  const doc: Record<string, unknown> = {
+    $schema: OPENCODE_SCHEMA_URL,
+  }
+  if (options.skillPath) {
+    doc.skills = { paths: [options.skillPath] }
+  }
+  doc.mcp = { [serverName]: entry }
+  doc.experimental = { mcp_timeout: entry.timeout }
+  return JSON.stringify(doc, null, 2)
+}
+
 export function formatShellArg(arg: string): string {
-  if (/^[A-Za-z0-9_./:=+-\\]+$/.test(arg)) {
+  if (/^[A-Za-z0-9_./:=+\\-]+$/.test(arg)) {
     return arg
   }
   return `"${arg.replace(/"/g, '\\"')}"`
@@ -331,7 +409,9 @@ function renderCodexToml(entry: McpServerEntry): string {
 
 export function renderMcpConfigSnippets(options: McpSnippetOptions): McpConfigSnippets {
   const entry = buildMcpServerEntry(options)
+  const opencodeEntry = buildOpenCodeMcpEntry(options)
   const json = JSON.stringify({ mcpServers: { [MCP_SERVER_NAME]: entry } }, null, 2)
+  const opencodeJson = renderOpenCodeConfigJson(opencodeEntry)
   const toml = renderCodexToml(entry)
   const cli: Record<CliMcpHost, McpRegisterCommandSpec> = {
     agy: buildMcpRegisterCommand('agy', options),
@@ -339,7 +419,7 @@ export function renderMcpConfigSnippets(options: McpSnippetOptions): McpConfigSn
     codex: buildMcpRegisterCommand('codex', options),
     qoder: buildMcpRegisterCommand('qoder', options),
   }
-  return { entry, json, toml, cli }
+  return { entry, opencodeEntry, json, opencodeJson, toml, cli }
 }
 
 export function resolveCursorMcpConfigPath(
@@ -350,6 +430,26 @@ export function resolveCursorMcpConfigPath(
     return path.join(path.resolve(options.cwd ?? process.cwd()), '.cursor', 'mcp.json')
   }
   return path.join(path.resolve(options.homeDir ?? os.homedir()), '.cursor', 'mcp.json')
+}
+
+export function resolveGeminiMcpConfigPath(
+  scope: InstallScope = 'user',
+  options: { homeDir?: string; cwd?: string } = {},
+): string {
+  if (scope === 'project') {
+    return path.join(path.resolve(options.cwd ?? process.cwd()), '.gemini', 'settings.json')
+  }
+  return path.join(path.resolve(options.homeDir ?? os.homedir()), '.gemini', 'settings.json')
+}
+
+export function resolveOpenCodeMcpConfigPath(
+  scope: InstallScope = 'user',
+  options: { homeDir?: string; cwd?: string } = {},
+): string {
+  if (scope === 'project') {
+    return path.join(path.resolve(options.cwd ?? process.cwd()), 'opencode.json')
+  }
+  return path.join(path.resolve(options.homeDir ?? os.homedir()), '.config', 'opencode', 'opencode.json')
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -402,6 +502,104 @@ export async function upsertMcpJsonFile(
 
   const replaced = Object.prototype.hasOwnProperty.call(mcpServers, serverName)
   mcpServers[serverName] = entry
+
+  await atomicWriteUtf8(absPath, `${JSON.stringify(root, null, 2)}\n`)
+  return { filePath: absPath, existed, replaced }
+}
+
+export async function upsertOpenCodeConfigFile(
+  filePath: string,
+  entry: OpenCodeMcpServerEntry,
+  options: UpsertOpenCodeConfigOptions = {},
+): Promise<UpsertMcpJsonResult> {
+  const absPath = path.resolve(filePath)
+  const serverName = options.serverName ?? MCP_SERVER_NAME
+  const minTimeout = options.minExperimentalMcpTimeoutMs ?? entry.timeout
+  let existed = false
+  let root: Record<string, unknown> = {}
+
+  try {
+    const rawText = await readFile(absPath, 'utf8')
+    existed = true
+    const trimmed = rawText.trim()
+    if (trimmed.length > 0) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(
+          `Existing OpenCode config at ${absPath} is not valid JSON (${reason}). Fix it manually before running setup.`,
+        )
+      }
+      if (!isPlainObject(parsed)) {
+        throw new Error(`Existing OpenCode config at ${absPath} must have a JSON object at root.`)
+      }
+      root = parsed
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err
+    }
+  }
+
+  if (root.$schema === undefined) {
+    root.$schema = OPENCODE_SCHEMA_URL
+  }
+
+  if (options.skillPath) {
+    let skills: Record<string, unknown>
+    if (root.skills === undefined) {
+      skills = {}
+      root.skills = skills
+    } else if (isPlainObject(root.skills)) {
+      skills = root.skills
+    } else {
+      throw new Error(`Existing OpenCode config at ${absPath} has a non-object "skills" field.`)
+    }
+
+    let pathsList: unknown[]
+    if (skills.paths === undefined) {
+      pathsList = []
+      skills.paths = pathsList
+    } else if (Array.isArray(skills.paths)) {
+      pathsList = skills.paths
+    } else {
+      throw new Error(`Existing OpenCode config at ${absPath} has a non-array "skills.paths" field.`)
+    }
+
+    if (!pathsList.includes(options.skillPath)) {
+      pathsList.push(options.skillPath)
+    }
+  }
+
+  let mcp: Record<string, unknown>
+  if (root.mcp === undefined) {
+    mcp = {}
+    root.mcp = mcp
+  } else if (isPlainObject(root.mcp)) {
+    mcp = root.mcp
+  } else {
+    throw new Error(`Existing OpenCode config at ${absPath} has a non-object "mcp" field.`)
+  }
+
+  const replaced = Object.prototype.hasOwnProperty.call(mcp, serverName)
+  mcp[serverName] = entry
+
+  let experimental: Record<string, unknown>
+  if (root.experimental === undefined) {
+    experimental = {}
+    root.experimental = experimental
+  } else if (isPlainObject(root.experimental)) {
+    experimental = root.experimental
+  } else {
+    throw new Error(`Existing OpenCode config at ${absPath} has a non-object "experimental" field.`)
+  }
+
+  const currentTimeout = experimental.mcp_timeout
+  if (typeof currentTimeout !== 'number' || !Number.isFinite(currentTimeout) || currentTimeout < minTimeout) {
+    experimental.mcp_timeout = minTimeout
+  }
 
   await atomicWriteUtf8(absPath, `${JSON.stringify(root, null, 2)}\n`)
   return { filePath: absPath, existed, replaced }

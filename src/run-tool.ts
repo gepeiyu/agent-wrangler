@@ -11,14 +11,10 @@ import {
   extractSessionId,
   looksLikeResumeFailure,
   renderTemplate,
-  truncate,
 } from './utils.js'
+import { isIgnoredStatePath, parseGitStatusPorcelain } from './worktree.js'
 
 const execFileAsync = promisify(execFile)
-
-function isIgnoredStatePath(file: string): boolean {
-  return file === '.agent-wrangler' || file.startsWith('.agent-wrangler/')
-}
 
 async function captureGitStatusMap(cwd: string): Promise<Map<string, string> | null> {
   try {
@@ -26,13 +22,12 @@ async function captureGitStatusMap(cwd: string): Promise<Map<string, string> | n
       cwd,
       timeout: 3000,
       windowsHide: true,
+      shell: false,
     })
+    const parsed = parseGitStatusPorcelain(stdout)
     const map = new Map<string, string>()
-    for (const line of stdout.split(/\r?\n/)) {
-      if (line.length < 4) continue
-      const status = line.slice(0, 2)
-      const file = line.slice(3).trim()
-      if (file) map.set(file, status)
+    for (const entry of parsed.entries) {
+      map.set(entry.filePath, entry.status)
     }
     return map
   } catch {
@@ -96,6 +91,7 @@ export async function runTool(
       stdin: promptVia === 'stdin' ? req.prompt : undefined,
       timeoutMs: cfg.timeoutMs ?? defaults.timeoutMs,
       signal: req.signal,
+      onSpawn: req.onSpawn,
     })
 
     if (outcome.aborted) {
@@ -114,11 +110,12 @@ export async function runTool(
       throw new ToolRunError(
         'exit',
         `[${cfg.name}] exited with code ${outcome.code ?? 'null'}: ${detail}`,
+        { exitCode: outcome.code },
       )
     }
 
     const raw = await extractResult(cfg, outcome.stdout, outputFile)
-    const { text, truncated } = truncate(raw, defaults.maxOutputChars)
+    const truncated = cfg.result.from === 'file' ? false : outcome.stdoutOverflow
     const sessionId = extractSessionId(cfg, outcome.stdout)
 
     let readonlyViolations: string[] | undefined
@@ -131,7 +128,7 @@ export async function runTool(
     }
 
     return {
-      text,
+      text: raw,
       sessionId,
       truncated,
       resumeFailed: false,

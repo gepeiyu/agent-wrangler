@@ -1,5 +1,7 @@
 export type Access = 'readonly' | 'write'
 
+export type IsolationMode = 'none' | 'worktree'
+
 export type PromptVia = 'argv' | 'stdin'
 
 export interface Logger {
@@ -47,6 +49,11 @@ export interface DefaultsConfig {
   timeoutMs: number
   maxOutputChars: number
   maxConcurrentPerWorkdir?: number
+  defaultIsolation?: IsolationMode
+  injectWranglerMd?: boolean
+  maxWranglerMdChars?: number
+  maxSummaryChars?: number
+  jobRetentionHours?: number
 }
 
 export interface SecurityConfig {
@@ -66,6 +73,11 @@ export interface ResolvedDefaultsConfig {
   timeoutMs: number
   maxOutputChars: number
   maxConcurrentPerWorkdir: number
+  defaultIsolation: IsolationMode
+  injectWranglerMd: boolean
+  maxWranglerMdChars: number
+  maxSummaryChars: number
+  jobRetentionHours: number
 }
 
 export interface WranglerConfig {
@@ -96,6 +108,7 @@ export interface ToolRunRequest {
   access: Access
   sessionId?: string
   signal?: AbortSignal
+  onSpawn?: (pid: number) => void
 }
 
 export interface ToolRunResult {
@@ -109,13 +122,18 @@ export interface ToolRunResult {
 export type ToolRunErrorKind = 'timeout' | 'aborted' | 'exit' | 'spawn' | 'arg_limit'
 
 export class ToolRunError extends Error {
+  public readonly exitCode?: number | null
+
   constructor(
     public readonly kind: ToolRunErrorKind,
     message: string,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; exitCode?: number | null },
   ) {
     super(message, options)
     this.name = 'ToolRunError'
+    if (options && 'exitCode' in options) {
+      this.exitCode = options.exitCode
+    }
   }
 }
 
@@ -132,6 +150,76 @@ export interface SessionStoreData {
   slots: Record<string, SlotRecord>
 }
 
+export interface VerificationSummary {
+  isGitRepo: boolean
+  isolation: IsolationMode
+  worktreeName?: string
+  worktreePath?: string
+  branch?: string
+  baseRef?: string
+  commitsAhead?: number
+  changedFilesCount: number
+  untrackedFilesCount: number
+  diffStat: string
+  mainWorktreeDirty?: boolean
+}
+
+export interface WorktreeMetadataRecord {
+  name: string
+  branch: string
+  baseRef: string
+  baseSha: string
+  sessionKey: string
+  createdAt: string
+}
+
+export interface WorktreeMetadataStore {
+  version: 1
+  worktrees: Record<string, WorktreeMetadataRecord>
+}
+
+export interface WorktreeListItem {
+  name: string
+  path: string
+  branch: string
+  baseRef: string
+  headSha: string
+  commitsAhead: number
+  changedFilesCount: number
+  untrackedFilesCount: number
+  dirty: boolean
+}
+
+export interface WorktreeDiffResult {
+  name: string
+  path: string
+  branch: string
+  baseRef: string
+  commitsAhead: number
+  changedFilesCount: number
+  untrackedFilesCount: number
+  statusLines: string[]
+  diffStat: string
+  patch: string
+  truncated: boolean
+}
+
+export interface WorktreeCleanupResult {
+  name: string
+  path: string
+  removedWorktree: boolean
+  deletedBranch: boolean
+  clearedSessionSlots: string[]
+}
+
+export interface ProjectConventionsSummary {
+  found: boolean
+  path?: string
+  chars?: number
+  truncatedForInjection?: boolean
+  preview?: string
+}
+
 export interface WrangleOutput {
   output: string
   tool: string
@@ -143,6 +231,9 @@ export interface WrangleOutput {
   resumeFallback: boolean
   truncated: boolean
   durationMs: number
+  verification?: VerificationSummary
+  reportPath?: string
+  wranglerMdInjected?: boolean
 }
 
 export interface ProbeResult {
@@ -175,4 +266,40 @@ export interface DescriptionLintHint {
   path: string
   level: 'warning' | 'info'
   message: string
+}
+
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled'
+
+export interface JobRecord {
+  version: 1
+  jobId: string
+  status: JobStatus
+  role: string
+  tool: string
+  access: Access
+  workdir: string
+  effectiveCwd: string
+  sessionSlot: string
+  isolation: IsolationMode
+  worktreeName?: string
+  worktreePath?: string
+  branch?: string
+  baseRef?: string
+  wrapperPid?: number
+  workerPid?: number
+  createdAt: string
+  startedAt?: string
+  finishedAt?: string
+  durationMs?: number
+  exitCode?: number | null
+  sessionId?: string
+  reusedSession?: boolean
+  resumeFallback?: boolean
+  truncated?: boolean
+  changedFilesCount?: number
+  reportPath?: string
+  logPath: string
+  verification?: VerificationSummary
+  summary?: string
+  error?: string
 }

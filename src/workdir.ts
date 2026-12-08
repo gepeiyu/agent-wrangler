@@ -1,5 +1,9 @@
+import { execFile } from 'node:child_process'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 export function normalizePathForCompare(p: string, platform: NodeJS.Platform = process.platform): string {
   const pathImpl = platform === 'win32' ? path.win32 : path.posix
@@ -76,4 +80,29 @@ export async function resolveWorkdir(
   }
 
   return canonicalTarget
+}
+
+/**
+ * Best-effort lookup of the canonical Git repository root containing `dirPath`.
+ * Runs `git rev-parse --show-toplevel` with `shell: false` (INV-01).
+ * Returns `null` if `dirPath` is not inside a Git repository or `git` is unavailable.
+ */
+export async function tryResolveGitRepoRoot(dirPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dirPath,
+      timeout: 5000,
+      windowsHide: true,
+      shell: false,
+    })
+    const rawRoot = stdout.trim()
+    if (!rawRoot) return null
+    try {
+      return await realpath(rawRoot)
+    } catch {
+      return path.resolve(rawRoot)
+    }
+  } catch {
+    return null
+  }
 }

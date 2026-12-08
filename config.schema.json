@@ -176,6 +176,35 @@
           "minimum": 1,
           "default": 4,
           "description": "Maximum concurrent external agent invocations per workdir."
+        },
+        "defaultIsolation": {
+          "type": "string",
+          "enum": ["none", "worktree"],
+          "default": "none",
+          "description": "Default isolation mode for wrangle_agent calls ('none' or 'worktree')."
+        },
+        "injectWranglerMd": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether to inject discovered WRANGLER.md project conventions on fresh worker sessions."
+        },
+        "maxWranglerMdChars": {
+          "type": "integer",
+          "minimum": 200,
+          "default": 4000,
+          "description": "Maximum character budget for injected WRANGLER.md conventions on fresh sessions."
+        },
+        "maxSummaryChars": {
+          "type": "integer",
+          "minimum": 200,
+          "default": 4000,
+          "description": "Maximum inline summary characters returned when a full worker report is persisted (must be <= maxOutputChars)."
+        },
+        "jobRetentionHours": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 168,
+          "description": "Default retention threshold in hours for pruning terminal async job records via 'agent-wrangler jobs prune'."
         }
       }
     },

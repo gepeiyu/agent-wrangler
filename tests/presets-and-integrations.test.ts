@@ -6,15 +6,23 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { validateConfig } from '../src/config.js'
 import { buildWrangleDescription, lintDescriptions } from '../src/description.js'
 import {
+  DEFAULT_OPENCODE_MCP_TIMEOUT_MS,
+  OPENCODE_SCHEMA_URL,
   buildMcpRegisterCommand,
+  buildOpenCodeMcpEntry,
+  formatShellArg,
   getBundledSkillFilePath,
+  hostToSkillTarget,
   installSkillFiles,
   normalizeHostTarget,
   normalizeSkillTarget,
   renderMcpConfigSnippets,
   resolveCursorMcpConfigPath,
+  resolveGeminiMcpConfigPath,
+  resolveOpenCodeMcpConfigPath,
   resolveSkillInstallDirs,
   upsertMcpJsonFile,
+  upsertOpenCodeConfigFile,
 } from '../src/integrations.js'
 import { SERVER_VERSION } from '../src/mcp.js'
 import {
@@ -46,7 +54,7 @@ afterAll(async () => {
 })
 
 describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descriptions', () => {
-  it('validates all 5 presets via --presets all, emits valid schema URL, and passes description lint cleanly', async () => {
+  it('validates all 6 presets via --presets all, emits valid schema URL, and passes description lint cleanly', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
     expect(raw.$schema).toBe(CONFIG_SCHEMA_URL)
     expect(raw.tools.map((t) => t.name)).toEqual([...ALL_PRESET_NAMES])
@@ -55,8 +63,15 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     for (const toolName of ALL_PRESET_NAMES) {
       expect(config.toolsByName[toolName]).toBeDefined()
       expect(config.roles.some((r) => r.tool === toolName)).toBe(true)
+      expect(config.roles.some((r) => r.tool === toolName && r.access === 'write')).toBe(true)
       expect(config.toolsByName[toolName]!.accessArgs?.write).toEqual(WRITE_POLICY_ARGS[toolName].full)
     }
+
+    const agyExec = config.rolesByName.agy_exec
+    expect(agyExec).toBeDefined()
+    expect(agyExec!.tool).toBe('antigravity')
+    expect(agyExec!.access).toBe('write')
+    expect(agyExec!.sessionSlot).toBe('agy_exec')
 
     // All built-in English descriptions must stay within length limits with zero lint warnings/hints
     expect(warnings.filter((w) => w.includes('.description'))).toEqual([])
@@ -133,6 +148,7 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     await makeFakeBin('agy', 'exe')
     await makeFakeBin('codex', 'shim')
     await makeFakeBin('qodercli', 'exe')
+    await makeFakeBin('gemini', 'shim')
 
     const isolatedEnv: NodeJS.ProcessEnv = { PATH: fakeBinDir, Path: fakeBinDir }
 
@@ -140,14 +156,22 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
       'antigravity',
       'codex',
       'qoder',
+      'gemini',
     ])
     expect(await detectInstalledPresets({ excludeHost: 'agy', env: isolatedEnv })).toEqual([
       'codex',
       'qoder',
+      'gemini',
     ])
     expect(await detectInstalledPresets({ excludeHost: 'qoder', env: isolatedEnv })).toEqual([
       'antigravity',
       'codex',
+      'gemini',
+    ])
+    expect(await detectInstalledPresets({ excludeHost: 'gemini', env: isolatedEnv })).toEqual([
+      'antigravity',
+      'codex',
+      'qoder',
     ])
 
     const emptyBinDir = path.join(tmpRoot, 'empty-bin')
@@ -162,6 +186,8 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
       codex: ['antigravity', 'claude'],
       cursor: ['antigravity', 'codex', 'claude'],
       qoder: ['antigravity', 'codex', 'claude'],
+      gemini: ['antigravity', 'codex', 'claude'],
+      opencode: ['antigravity', 'codex', 'claude'],
       generic: ['antigravity', 'codex', 'claude'],
     }
 
@@ -176,10 +202,11 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     }
   })
 
-  it('normalizes preset aliases (agy, qodercli, all) without duplicates', () => {
-    expect(expandPresetNames(['agy', 'antigravity', 'qodercli', 'qoder'])).toEqual([
+  it('normalizes preset aliases (agy, qodercli, gemini-cli, all) without duplicates', () => {
+    expect(expandPresetNames(['agy', 'antigravity', 'qodercli', 'qoder', 'gemini-cli', 'gemini'])).toEqual([
       'antigravity',
       'qoder',
+      'gemini',
     ])
     expect(expandPresetNames(['all'])).toEqual([...ALL_PRESET_NAMES])
   })
@@ -239,20 +266,55 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     expect(qoderResumeArgs).toContain('--resume')
     expect(qoderResumeArgs).toContain('qod-sess-42')
     expect(qoderResumeArgs).toContain('--yolo')
+
+    const geminiPreset = TOOL_PRESETS.gemini!
+    const geminiJson = JSON.stringify({
+      session_id: 'gem-sess-77',
+      response: 'Gemini CLI analysis complete',
+    })
+    expect(extractSessionId(geminiPreset, geminiJson)).toBe('gem-sess-77')
+    expect(await extractResult(geminiPreset, geminiJson)).toBe('Gemini CLI analysis complete')
+    const geminiReadonlyArgs = renderTemplate(geminiPreset.createTemplate, {
+      prompt: 'Inspect architecture',
+      accessArgs: geminiPreset.accessArgs!.readonly,
+    })
+    expect(geminiReadonlyArgs).toContain('--approval-mode')
+    expect(geminiReadonlyArgs).toContain('plan')
+    const geminiResumeArgs = renderTemplate(geminiPreset.resumeTemplate, {
+      prompt: 'Apply fix',
+      sessionId: 'gem-sess-77',
+      accessArgs: geminiPreset.accessArgs!.write,
+    })
+    expect(geminiResumeArgs).toContain('--resume')
+    expect(geminiResumeArgs).toContain('gem-sess-77')
+    expect(geminiResumeArgs).toContain('--approval-mode')
+    expect(geminiResumeArgs).toContain('yolo')
   })
 
-  it('produces English host-agnostic descriptions, English SKILL.md, and dynamic SERVER_VERSION', async () => {
+  it('produces English host-agnostic descriptions, English SKILL.md covering all 6 MCP tools, and dynamic SERVER_VERSION', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
     const { config } = await validateConfig(raw)
     const desc = buildWrangleDescription(config)
     expect(desc).toContain('host agent')
     expect(desc).toContain('planning')
+    expect(desc).toContain('agy_exec')
     expect(desc).toContain('cursor_exec')
     expect(desc).toContain('qoder_exec')
+    expect(desc).toContain('gemini_exec')
     expect(/[\u4e00-\u9fff]/.test(desc)).toBe(false)
 
     const skillText = await readFile(getBundledSkillFilePath(), 'utf8')
     expect(skillText).toContain('name: agent-wrangler')
+    for (const toolName of [
+      'wrangle_agent',
+      'wrangle_list_roles',
+      'wrangle_check',
+      'wrangle_reset_slot',
+      'wrangle_worktree',
+      'wrangle_job',
+    ]) {
+      expect(skillText).toContain(toolName)
+    }
     expect(/[\u4e00-\u9fff]/.test(skillText)).toBe(false)
     expect(skillText.toLowerCase()).not.toContain('dsh')
 
@@ -268,12 +330,19 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(normalizeHostTarget('antigravity')).toBe('agy')
     expect(normalizeHostTarget('claude-code')).toBe('claude')
     expect(normalizeHostTarget('qodercli')).toBe('qoder')
+    expect(normalizeHostTarget('gemini-cli')).toBe('gemini')
+    expect(normalizeHostTarget('opencode')).toBe('opencode')
+    expect(normalizeHostTarget('open-code')).toBe('opencode')
     expect(normalizeHostTarget('cursor')).toBe('cursor')
     expect(normalizeHostTarget('generic')).toBe('generic')
     expect(normalizeHostTarget('unknown')).toBeUndefined()
 
     expect(normalizeSkillTarget('standard')).toBe('agents')
+    expect(normalizeSkillTarget('opencode')).toBe('agents')
+    expect(normalizeSkillTarget('open-code')).toBe('agents')
+    expect(hostToSkillTarget('opencode')).toBe('agents')
     expect(normalizeSkillTarget('qodercli')).toBe('qoder')
+    expect(normalizeSkillTarget('gemini-cli')).toBe('gemini')
     expect(normalizeSkillTarget('all')).toBe('all')
     expect(normalizeSkillTarget('invalid')).toBeUndefined()
   })
@@ -294,6 +363,32 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(parsedJson.mcpServers['agent-wrangler'].command).toBe('/usr/local/bin/node')
     expect(parsedJson.mcpServers['agent-wrangler'].args).toEqual([path.resolve(mcpPath)])
     expect(parsedJson.mcpServers['agent-wrangler'].env.AGENT_WRANGLER_CONFIG).toBe(path.resolve(cfgPath))
+
+    const parsedOpenCode = JSON.parse(snippets.opencodeJson) as {
+      $schema: string
+      mcp: {
+        'agent-wrangler': {
+          type: string
+          command: string[]
+          enabled: boolean
+          timeout: number
+          environment: Record<string, string>
+        }
+      }
+      experimental: { mcp_timeout: number }
+    }
+    expect(parsedOpenCode.$schema).toBe(OPENCODE_SCHEMA_URL)
+    expect(parsedOpenCode.mcp['agent-wrangler'].type).toBe('local')
+    expect(parsedOpenCode.mcp['agent-wrangler'].command).toEqual([
+      '/usr/local/bin/node',
+      path.resolve(mcpPath),
+    ])
+    expect(parsedOpenCode.mcp['agent-wrangler'].enabled).toBe(true)
+    expect(parsedOpenCode.mcp['agent-wrangler'].timeout).toBe(DEFAULT_OPENCODE_MCP_TIMEOUT_MS)
+    expect(parsedOpenCode.mcp['agent-wrangler'].environment.AGENT_WRANGLER_CONFIG).toBe(
+      path.resolve(cfgPath),
+    )
+    expect(parsedOpenCode.experimental.mcp_timeout).toBe(DEFAULT_OPENCODE_MCP_TIMEOUT_MS)
 
     expect(snippets.toml).toContain('[mcp_servers.agent-wrangler]')
     expect(snippets.toml).toContain('[mcp_servers.agent-wrangler.env]')
@@ -351,6 +446,12 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(resolveCursorMcpConfigPath('project', { cwd: fakeCwd })).toBe(
       path.join(fakeCwd, '.cursor', 'mcp.json'),
     )
+    expect(resolveGeminiMcpConfigPath('user', { homeDir: fakeHome })).toBe(
+      path.join(fakeHome, '.gemini', 'settings.json'),
+    )
+    expect(resolveGeminiMcpConfigPath('project', { cwd: fakeCwd })).toBe(
+      path.join(fakeCwd, '.gemini', 'settings.json'),
+    )
 
     const mcpFile = path.join(fakeHome, '.cursor', 'mcp.json')
     const entry1 = { command: 'node', args: ['/a/mcp.js'], env: { AGENT_WRANGLER_CONFIG: '/cfg1.json' } }
@@ -395,6 +496,73 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(await readFile(brokenFile, 'utf8')).toBe('{ invalid json')
   })
 
+  it('safely creates, merges, preserves higher timeout, wires skills.paths, and protects opencode.json', async () => {
+    const fakeHome = path.join(tmpRoot, 'opencode-home')
+    const fakeCwd = path.join(tmpRoot, 'opencode-proj')
+    expect(resolveOpenCodeMcpConfigPath('user', { homeDir: fakeHome })).toBe(
+      path.join(fakeHome, '.config', 'opencode', 'opencode.json'),
+    )
+    expect(resolveOpenCodeMcpConfigPath('project', { cwd: fakeCwd })).toBe(
+      path.join(fakeCwd, 'opencode.json'),
+    )
+
+    const ocFile = path.join(fakeCwd, 'opencode.json')
+    const entry1 = buildOpenCodeMcpEntry({
+      configPath: path.join(tmpRoot, 'cfg1.json'),
+      mcpEntryPath: path.join(repoRoot, 'dist', 'mcp.js'),
+      nodeExecPath: '/usr/local/bin/node',
+    })
+
+    const first = await upsertOpenCodeConfigFile(ocFile, entry1, { skillPath: '.agents/skills' })
+    expect(first.existed).toBe(false)
+    expect(first.replaced).toBe(false)
+    const parsed1 = JSON.parse(await readFile(ocFile, 'utf8')) as {
+      $schema: string
+      skills: { paths: string[] }
+      mcp: Record<string, unknown>
+      experimental: { mcp_timeout: number }
+    }
+    expect(parsed1.$schema).toBe(OPENCODE_SCHEMA_URL)
+    expect(parsed1.skills.paths).toEqual(['.agents/skills'])
+    expect(parsed1.mcp['agent-wrangler']).toEqual(entry1)
+    expect(parsed1.experimental.mcp_timeout).toBe(DEFAULT_OPENCODE_MCP_TIMEOUT_MS)
+
+    // Merge into existing config with other MCP server, higher timeout, and pre-existing skill path
+    await writeFile(
+      ocFile,
+      JSON.stringify({
+        username: 'dev',
+        skills: { paths: ['./custom-skills', '.agents/skills'] },
+        mcp: { existing: { type: 'remote', url: 'https://example.com' } },
+        experimental: { mcp_timeout: 900_000, primary_tools: ['edit'] },
+      }),
+      'utf8',
+    )
+    const merged = await upsertOpenCodeConfigFile(ocFile, entry1, { skillPath: '.agents/skills' })
+    expect(merged.existed).toBe(true)
+    expect(merged.replaced).toBe(false)
+    const parsed2 = JSON.parse(await readFile(ocFile, 'utf8')) as {
+      $schema: string
+      username: string
+      skills: { paths: string[] }
+      mcp: Record<string, unknown>
+      experimental: { mcp_timeout: number; primary_tools: string[] }
+    }
+    expect(parsed2.$schema).toBe(OPENCODE_SCHEMA_URL)
+    expect(parsed2.username).toBe('dev')
+    expect(parsed2.skills.paths).toEqual(['./custom-skills', '.agents/skills'])
+    expect(parsed2.mcp.existing).toEqual({ type: 'remote', url: 'https://example.com' })
+    expect(parsed2.mcp['agent-wrangler']).toEqual(entry1)
+    expect(parsed2.experimental.mcp_timeout).toBe(900_000)
+    expect(parsed2.experimental.primary_tools).toEqual(['edit'])
+
+    // Broken JSON is rejected without clobbering
+    const brokenOc = path.join(tmpRoot, 'broken-opencode.json')
+    await writeFile(brokenOc, '{ invalid', 'utf8')
+    await expect(upsertOpenCodeConfigFile(brokenOc, entry1)).rejects.toThrow('not valid JSON')
+    expect(await readFile(brokenOc, 'utf8')).toBe('{ invalid')
+  })
+
   it('installs universal SKILL.md into standard, per-host, all, and custom directories', async () => {
     const fakeHome = path.join(tmpRoot, 'skill-home')
     const fakeCwd = path.join(tmpRoot, 'skill-proj')
@@ -407,15 +575,17 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
       path.join(fakeHome, '.codex', 'skills', 'agent-wrangler'),
       path.join(fakeHome, '.cursor', 'skills', 'agent-wrangler'),
       path.join(fakeHome, '.qoder', 'skills', 'agent-wrangler'),
+      path.join(fakeHome, '.gemini', 'skills', 'agent-wrangler'),
     ])
 
     const projectAllDirs = resolveSkillInstallDirs('all', 'project', { homeDir: fakeHome, cwd: fakeCwd })
-    expect(projectAllDirs).toHaveLength(5)
+    expect(projectAllDirs).toHaveLength(6)
     expect(projectAllDirs).toContain(path.join(fakeCwd, '.qoder', 'skills', 'agent-wrangler'))
     expect(projectAllDirs).toContain(path.join(fakeCwd, '.cursor', 'skills', 'agent-wrangler'))
+    expect(projectAllDirs).toContain(path.join(fakeCwd, '.gemini', 'skills', 'agent-wrangler'))
 
     const installed = await installSkillFiles({ target: 'all', scope: 'user', homeDir: fakeHome })
-    expect(installed.installedFiles).toHaveLength(6)
+    expect(installed.installedFiles).toHaveLength(7)
     const expectedContent = await readFile(getBundledSkillFilePath(), 'utf8')
     for (const file of installed.installedFiles) {
       expect(await readFile(file, 'utf8')).toBe(expectedContent)
@@ -429,5 +599,17 @@ describe('Multi-Harness MCP Snippets, Cursor JSON Merge & Skill Installer', () =
     expect(customInstalled.installedFiles).toEqual([
       path.join(customParent, 'agent-wrangler', 'SKILL.md'),
     ])
+  })
+
+  it('Review P3-2 regression: formatShellArg quotes shell metacharacters like ; ? < > [ while leaving flags unquoted', () => {
+    expect(formatShellArg('--scope')).toBe('--scope')
+    expect(formatShellArg('C:\\git\\agent-wrangler\\dist\\mcp.js')).toBe(
+      'C:\\git\\agent-wrangler\\dist\\mcp.js',
+    )
+    expect(formatShellArg('foo;rm')).toBe('"foo;rm"')
+    expect(formatShellArg('path?query')).toBe('"path?query"')
+    expect(formatShellArg('a<b')).toBe('"a<b"')
+    expect(formatShellArg('a>b')).toBe('"a>b"')
+    expect(formatShellArg('a[0]')).toBe('"a[0]"')
   })
 })

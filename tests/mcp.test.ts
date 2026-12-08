@@ -1,13 +1,17 @@
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { validateConfig } from '../src/config.js'
 import { buildWrangleDescription } from '../src/description.js'
 import type { RawWranglerConfig } from '../src/types.js'
+
+const execFileAsync = promisify(execFile)
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..')
@@ -18,8 +22,12 @@ let tmpRoot: string
 let workProject: string
 let outsideDir: string
 
-function makeMockConfig(allowedRoots: string[], extra?: { sleepMs?: number }): RawWranglerConfig {
+function makeMockConfig(
+  allowedRoots: string[],
+  extra?: { sleepMs?: number; writeFile?: string },
+): RawWranglerConfig {
   const sleepArgs = extra?.sleepMs ? ['--sleep-ms', String(extra.sleepMs)] : []
+  const writeArgs = extra?.writeFile ? ['--write-file', extra.writeFile] : []
   return {
     tools: [
       {
@@ -33,6 +41,7 @@ function makeMockConfig(allowedRoots: string[], extra?: { sleepMs?: number }): R
           'file',
           '--stdin',
           ...sleepArgs,
+          ...writeArgs,
           '{{accessArgs}}',
           '--output-file',
           '{{outputFile}}',
@@ -43,6 +52,7 @@ function makeMockConfig(allowedRoots: string[], extra?: { sleepMs?: number }): R
           'file',
           '--stdin',
           ...sleepArgs,
+          ...writeArgs,
           '{{accessArgs}}',
           '--resume',
           '{{sessionId}}',
@@ -163,7 +173,7 @@ afterAll(async () => {
 })
 
 describe('Universal stdio MCP Server (dist/mcp.js)', () => {
-  it('exposes 4 tools, matches buildWrangleDescription byte-for-byte, handles execution->rework reuse, list/check/reset, and hot reload', async () => {
+  it('exposes exactly 6 tools (INV-06), matches buildWrangleDescription byte-for-byte, handles execution->rework reuse, list/check/reset, and hot reload', async () => {
     const cfgPath = path.join(tmpRoot, 'config.json')
     const rawCfg = makeMockConfig([workProject])
     await writeFile(cfgPath, JSON.stringify(rawCfg, null, 2), 'utf8')
@@ -171,7 +181,7 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
 
     const { client, close } = await connectMcpClient(cfgPath)
     try {
-      // 1. listTools returns 4 tools with exact description & role enum
+      // 1. listTools returns exactly 6 tools (INV-06 / v0.4.4) with exact description, role enum, and isolation schema
       const listed = await client.listTools()
       const names = listed.tools.map((t) => t.name)
       expect(names).toEqual([
@@ -179,12 +189,22 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
         'wrangle_list_roles',
         'wrangle_check',
         'wrangle_reset_slot',
+        'wrangle_worktree',
+        'wrangle_job',
       ])
+      expect(listed.tools).toHaveLength(6)
 
       const wrangleTool = listed.tools.find((t) => t.name === 'wrangle_agent')!
       expect(wrangleTool.description).toBe(buildWrangleDescription(validatedCfg))
-      const roleProp = (wrangleTool.inputSchema.properties as Record<string, { enum?: string[] }>).role
-      expect(roleProp?.enum).toEqual(['execution', 'rework', 'second_opinion'])
+      const wrangleProps = wrangleTool.inputSchema.properties as Record<
+        string,
+        { enum?: string[]; type?: string }
+      >
+      expect(wrangleProps.role?.enum).toEqual(['execution', 'rework', 'second_opinion'])
+      expect(wrangleProps.isolation?.enum).toEqual(['none', 'worktree'])
+      expect(wrangleProps.worktreeName?.type).toBe('string')
+      expect(wrangleProps.baseRef?.type).toBe('string')
+      expect(wrangleProps.keepWorktree?.type).toBe('boolean')
 
       // 2. execution -> rework reuses session & returns metadata header + structuredContent
       const execCall = await client.callTool({
@@ -366,4 +386,441 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
       await close()
     }
   }, 20_000)
+
+  it('supports wrangle_agent isolation="worktree" and wrangle_worktree list/diff/cleanup end-to-end', async () => {
+    const gitProj = path.join(tmpRoot, 'mcp-git-proj')
+    await mkdir(gitProj, { recursive: true })
+    await execFileAsync('git', ['init', '-q'], { cwd: gitProj, windowsHide: true })
+    await execFileAsync('git', ['config', 'user.email', 'mcp@test.local'], {
+      cwd: gitProj,
+      windowsHide: true,
+    })
+    await execFileAsync('git', ['config', 'user.name', 'MCP Test'], {
+      cwd: gitProj,
+      windowsHide: true,
+    })
+    await writeFile(
+      path.join(gitProj, '.git', 'info', 'exclude'),
+      '.mock-cli-sessions/\n.agent-wrangler/\n',
+      { flag: 'a' },
+    )
+    await writeFile(path.join(gitProj, 'README.md'), '# mcp git\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: gitProj, windowsHide: true })
+    await execFileAsync('git', ['commit', '-q', '-m', 'init'], { cwd: gitProj, windowsHide: true })
+
+    const wtCfgPath = path.join(tmpRoot, 'wt-mcp-config.json')
+    const rawCfg = makeMockConfig([gitProj], { writeFile: 'mcp-feature.ts' })
+    await writeFile(wtCfgPath, JSON.stringify(rawCfg, null, 2), 'utf8')
+
+    const { client, close } = await connectMcpClient(wtCfgPath)
+    try {
+      const execCall = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'execution',
+          workdir: gitProj,
+          prompt: 'Implement MCP feature',
+          isolation: 'worktree',
+          worktreeName: 'mcp-feat',
+        },
+      })
+      expect(execCall.isError).toBeFalsy()
+      const execText = (execCall.content as Array<{ type: string; text: string }>)[0]!.text
+      expect(execText).toContain('worktree=mcp-feat')
+      expect(execText).toContain('branch=wrangler/mcp-feat')
+      expect(execText).toContain('changed=1')
+
+      const execStruct = execCall.structuredContent as {
+        verification: {
+          isGitRepo: boolean
+          isolation: string
+          worktreeName: string
+          branch: string
+          changedFilesCount: number
+          untrackedFilesCount: number
+        }
+      }
+      expect(execStruct.verification).toMatchObject({
+        isGitRepo: true,
+        isolation: 'worktree',
+        worktreeName: 'mcp-feat',
+        branch: 'wrangler/mcp-feat',
+        changedFilesCount: 1,
+        untrackedFilesCount: 1,
+      })
+
+      // list
+      const listCall = await client.callTool({
+        name: 'wrangle_worktree',
+        arguments: { workdir: gitProj, action: 'list' },
+      })
+      expect(listCall.isError).toBeFalsy()
+      const listData = listCall.structuredContent as {
+        worktrees: Array<{ name: string; branch: string; dirty: boolean }>
+      }
+      expect(listData.worktrees).toHaveLength(1)
+      expect(listData.worktrees[0]).toMatchObject({
+        name: 'mcp-feat',
+        branch: 'wrangler/mcp-feat',
+        dirty: true,
+      })
+
+      // diff
+      const diffCall = await client.callTool({
+        name: 'wrangle_worktree',
+        arguments: { workdir: gitProj, action: 'diff', worktreeName: 'mcp-feat' },
+      })
+      expect(diffCall.isError).toBeFalsy()
+      const diffData = diffCall.structuredContent as {
+        name: string
+        statusLines: string[]
+        changedFilesCount: number
+      }
+      expect(diffData.name).toBe('mcp-feat')
+      expect(diffData.changedFilesCount).toBe(1)
+      expect(diffData.statusLines).toContain('?? mcp-feature.ts')
+
+      // cleanup without force -> error
+      const dirtyCleanup = await client.callTool({
+        name: 'wrangle_worktree',
+        arguments: { workdir: gitProj, action: 'cleanup', worktreeName: 'mcp-feat' },
+      })
+      expect(dirtyCleanup.isError).toBe(true)
+
+      // cleanup with force -> succeeds
+      const forceCleanup = await client.callTool({
+        name: 'wrangle_worktree',
+        arguments: {
+          workdir: gitProj,
+          action: 'cleanup',
+          worktreeName: 'mcp-feat',
+          force: true,
+        },
+      })
+      expect(forceCleanup.isError).toBeFalsy()
+      expect(forceCleanup.structuredContent).toMatchObject({
+        name: 'mcp-feat',
+        removedWorktree: true,
+        deletedBranch: true,
+        clearedSessionSlots: ['execution@wt:mcp-feat'],
+      })
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it('SPEC-002: wrangle_list_roles surfaces projectConventions and wrangle_agent exposes reportPath & wranglerMdInjected in header and structuredContent', async () => {
+    const mdProj = path.join(tmpRoot, 'mcp-md-proj')
+    await mkdir(mdProj, { recursive: true })
+
+    const mdCfgPath = path.join(tmpRoot, 'md-mcp-config.json')
+    const rawCfg = makeMockConfig([mdProj])
+    await writeFile(mdCfgPath, JSON.stringify(rawCfg, null, 2), 'utf8')
+
+    const { client, close } = await connectMcpClient(mdCfgPath)
+    try {
+      // 1. Without WRANGLER.md -> projectConventions.found === false
+      const listBefore = await client.callTool({
+        name: 'wrangle_list_roles',
+        arguments: { workdir: mdProj },
+      })
+      expect(listBefore.isError).toBeFalsy()
+      const beforeData = listBefore.structuredContent as {
+        projectConventions?: { found: boolean }
+      }
+      expect(beforeData.projectConventions).toEqual({ found: false })
+
+      // 2. Create WRANGLER.md (> 1500 chars to verify preview bound) -> projectConventions.found === true
+      const conventionsText = '# Project Rules\nAlways run npm test.\n' + 'Rule detail. '.repeat(200)
+      await writeFile(path.join(mdProj, 'WRANGLER.md'), conventionsText, 'utf8')
+
+      const listAfter = await client.callTool({
+        name: 'wrangle_list_roles',
+        arguments: { workdir: mdProj },
+      })
+      expect(listAfter.isError).toBeFalsy()
+      const afterData = listAfter.structuredContent as {
+        projectConventions?: {
+          found: boolean
+          path?: string
+          chars?: number
+          truncatedForInjection?: boolean
+          preview?: string
+        }
+      }
+      expect(afterData.projectConventions?.found).toBe(true)
+      expect(afterData.projectConventions?.chars).toBe(conventionsText.length)
+      expect(afterData.projectConventions?.truncatedForInjection).toBe(false)
+      expect(afterData.projectConventions?.preview?.length).toBeLessThanOrEqual(1500)
+      expect(afterData.projectConventions?.preview).toContain('Always run npm test.')
+
+      // 3. wrangle_agent returns reportPath + wranglerMdInjected in structuredContent & report= in header
+      const callRes = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'execution',
+          workdir: mdProj,
+          prompt: 'Implement MCP protocol test',
+        },
+      })
+      expect(callRes.isError).toBeFalsy()
+      const callText = (callRes.content as Array<{ type: string; text: string }>)[0]!.text
+      const callStruct = callRes.structuredContent as {
+        reportPath?: string
+        wranglerMdInjected?: boolean
+      }
+      expect(callStruct.wranglerMdInjected).toBe(true)
+      expect(typeof callStruct.reportPath).toBe('string')
+      expect(callText).toContain(`report=.agent-wrangler/reports/${path.basename(callStruct.reportPath!)}`)
+    } finally {
+      await close()
+    }
+  }, 30_000)
+
+  it('SPEC-003: wrangle_job covers start/status/collect/cancel/list end-to-end with strict action parameter validation', async () => {
+    const jobProj = path.join(tmpRoot, 'mcp-job-proj')
+    await mkdir(jobProj, { recursive: true })
+    await execFileAsync('git', ['init', '-q'], { cwd: jobProj, windowsHide: true })
+    await execFileAsync('git', ['config', 'user.email', 'mcp-job@test.local'], {
+      cwd: jobProj,
+      windowsHide: true,
+    })
+    await execFileAsync('git', ['config', 'user.name', 'MCP Job Test'], {
+      cwd: jobProj,
+      windowsHide: true,
+    })
+    await writeFile(
+      path.join(jobProj, '.git', 'info', 'exclude'),
+      '.mock-cli-sessions/\n.agent-wrangler/\n',
+      { flag: 'a' },
+    )
+    await writeFile(path.join(jobProj, 'README.md'), '# mcp job\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: jobProj, windowsHide: true })
+    await execFileAsync('git', ['commit', '-q', '-m', 'init'], { cwd: jobProj, windowsHide: true })
+
+    const jobCfgPath = path.join(tmpRoot, 'job-mcp-config.json')
+    const rawCfg = makeMockConfig([jobProj], { sleepMs: 700, writeFile: 'async-mcp.ts' })
+    await writeFile(jobCfgPath, JSON.stringify(rawCfg, null, 2), 'utf8')
+
+    const { client, close } = await connectMcpClient(jobCfgPath)
+    try {
+      // 1. Reject mismatched action-specific parameters (REQ-JOB-06)
+      const badStartWithJobId = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'start',
+          workdir: jobProj,
+          role: 'execution',
+          prompt: 'hello',
+          jobId: 'job-invalid',
+        },
+      })
+      expect(badStartWithJobId.isError).toBe(true)
+
+      const badStatusWithPrompt = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'status',
+          workdir: jobProj,
+          jobId: 'job-20261208-000000-aaaaaa',
+          prompt: 'not allowed on status',
+        },
+      })
+      expect(badStatusWithPrompt.isError).toBe(true)
+
+      const badListWithWaitMs = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'list',
+          workdir: jobProj,
+          waitMs: 500,
+        },
+      })
+      expect(badListWithWaitMs.isError).toBe(true)
+
+      // 2. Start an isolated worktree job
+      const startCall = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'start',
+          workdir: jobProj,
+          role: 'execution',
+          prompt: 'Async MCP worktree feature',
+          isolation: 'worktree',
+        },
+      })
+      expect(startCall.isError).toBeFalsy()
+      const startData = startCall.structuredContent as {
+        jobId: string
+        status: string
+        worktreeName: string
+        branch: string
+        logPath: string
+      }
+      expect(startData.jobId).toMatch(/^job-/)
+      expect(startData.worktreeName).toMatch(/^job-[0-9a-f]{6}$/)
+      expect(startData.branch).toBe(`wrangler/${startData.worktreeName}`)
+
+      // 3. Immediate collect while active returns { ready: false, job } (NOT an error)
+      const earlyCollect = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'collect',
+          workdir: jobProj,
+          jobId: startData.jobId,
+          waitMs: 0,
+        },
+      })
+      expect(earlyCollect.isError).toBeFalsy()
+      const earlyData = earlyCollect.structuredContent as { ready: boolean; job: { status: string } }
+      expect(earlyData.ready).toBe(false)
+      expect(['queued', 'running']).toContain(earlyData.job.status)
+
+      // 4. status with waitMs waits until completion
+      const statusCall = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'status',
+          workdir: jobProj,
+          jobId: startData.jobId,
+          waitMs: 15_000,
+        },
+      })
+      expect(statusCall.isError).toBeFalsy()
+      const statusData = statusCall.structuredContent as { job: { status: string } }
+      expect(statusData.job.status).toBe('succeeded')
+
+      // 5. collect is idempotent and returns header + reportPath + verification
+      const collect1 = await client.callTool({
+        name: 'wrangle_job',
+        arguments: { action: 'collect', workdir: jobProj, jobId: startData.jobId },
+      })
+      const collect2 = await client.callTool({
+        name: 'wrangle_job',
+        arguments: { action: 'collect', workdir: jobProj, jobId: startData.jobId },
+      })
+      expect(collect1.isError).toBeFalsy()
+      expect(collect2.isError).toBeFalsy()
+      const c1Text = (collect1.content as Array<{ type: string; text: string }>)[0]!.text
+      const c2Text = (collect2.content as Array<{ type: string; text: string }>)[0]!.text
+      expect(c1Text).toBe(c2Text)
+      expect(c1Text).toContain(`jobId=${startData.jobId}`)
+      expect(c1Text).toContain(`worktree=${startData.worktreeName}`)
+      const c1Struct = collect1.structuredContent as {
+        ready: boolean
+        reportPath: string
+        verification: { changedFilesCount: number; worktreeName: string }
+      }
+      expect(c1Struct.ready).toBe(true)
+      expect(typeof c1Struct.reportPath).toBe('string')
+      expect(c1Struct.verification.changedFilesCount).toBe(1)
+      expect(c1Struct.verification.worktreeName).toBe(startData.worktreeName)
+
+      // 6. Start a second job and cancel it via wrangle_job(action="cancel")
+      const cancelTargetStart = await client.callTool({
+        name: 'wrangle_job',
+        arguments: {
+          action: 'start',
+          workdir: jobProj,
+          role: 'second_opinion',
+          prompt: 'Cancel me from MCP',
+        },
+      })
+      expect(cancelTargetStart.isError).toBeFalsy()
+      const cancelJobId = (cancelTargetStart.structuredContent as { jobId: string }).jobId
+
+      const cancelCall = await client.callTool({
+        name: 'wrangle_job',
+        arguments: { action: 'cancel', workdir: jobProj, jobId: cancelJobId },
+      })
+      expect(cancelCall.isError).toBeFalsy()
+      const cancelData = cancelCall.structuredContent as { job: { status: string } }
+      expect(cancelData.job.status).toBe('cancelled')
+
+      // 7. list with statusFilter="terminal" includes both jobs
+      const listCall = await client.callTool({
+        name: 'wrangle_job',
+        arguments: { action: 'list', workdir: jobProj, statusFilter: 'terminal' },
+      })
+      expect(listCall.isError).toBeFalsy()
+      const listData = listCall.structuredContent as { jobs: Array<{ jobId: string; status: string }> }
+      const listedIds = listData.jobs.map((j) => j.jobId)
+      expect(listedIds).toContain(startData.jobId)
+      expect(listedIds).toContain(cancelJobId)
+
+      // 8. Review regressions (P2-4 & P1-3): strict MCP runtime arg validation & monorepo wrangle_reset_slot
+      const badAgentResume = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'execution',
+          workdir: jobProj,
+          prompt: 'hello',
+          resume: 'false' as unknown as boolean,
+        },
+      })
+      expect(badAgentResume.isError).toBe(true)
+
+      const badAgentUnknown = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'execution',
+          workdir: jobProj,
+          prompt: 'hello',
+          bogusFlag: true,
+        },
+      })
+      expect(badAgentUnknown.isError).toBe(true)
+
+      const badWtListForce = await client.callTool({
+        name: 'wrangle_worktree',
+        arguments: {
+          workdir: jobProj,
+          action: 'list',
+          force: true,
+        },
+      })
+      expect(badWtListForce.isError).toBe(true)
+
+      // Monorepo subdir wrangle_reset_slot clears sub:packages/api#execution without affecting repo root
+      const subDir = path.join(jobProj, 'packages', 'api')
+      await mkdir(subDir, { recursive: true })
+      const rootRun = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: { role: 'execution', workdir: jobProj, prompt: 'root turn' },
+      })
+      expect(rootRun.isError).toBeFalsy()
+      const rootSid = (rootRun.structuredContent as { sessionId: string }).sessionId
+
+      const subRun = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: { role: 'execution', workdir: subDir, prompt: 'sub turn' },
+      })
+      expect(subRun.isError).toBeFalsy()
+
+      const subReset = await client.callTool({
+        name: 'wrangle_reset_slot',
+        arguments: { workdir: subDir, sessionSlot: 'execution' },
+      })
+      expect(subReset.isError).toBeFalsy()
+      expect(subReset.structuredContent).toMatchObject({
+        cleared: true,
+        resolvedSlotKey: 'sub:packages/api#execution',
+      })
+
+      // Repo root execution slot MUST remain intact
+      const rolesAfterSubReset = await client.callTool({
+        name: 'wrangle_list_roles',
+        arguments: { workdir: jobProj },
+      })
+      const slotsMap = (
+        rolesAfterSubReset.structuredContent as {
+          workdirSlots: { slots: Record<string, { sessionId: string }> }
+        }
+      ).workdirSlots.slots
+      expect(slotsMap.execution?.sessionId).toBe(rootSid)
+      expect(slotsMap['sub:packages/api#execution']).toBeUndefined()
+    } finally {
+      await close()
+    }
+  }, 40_000)
 })

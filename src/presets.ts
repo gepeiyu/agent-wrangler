@@ -1,9 +1,24 @@
 import { resolveExecutable } from './process.js'
 import type { RawWranglerConfig, RoleConfig, ToolConfig } from './types.js'
 
-export type HostTarget = 'agy' | 'claude' | 'codex' | 'cursor' | 'qoder' | 'generic'
+export type HostTarget =
+  | 'agy'
+  | 'claude'
+  | 'codex'
+  | 'cursor'
+  | 'qoder'
+  | 'gemini'
+  | 'opencode'
+  | 'generic'
 
-export const ALL_PRESET_NAMES = ['antigravity', 'codex', 'claude', 'cursor', 'qoder'] as const
+export const ALL_PRESET_NAMES = [
+  'antigravity',
+  'codex',
+  'claude',
+  'cursor',
+  'qoder',
+  'gemini',
+] as const
 export type PresetName = (typeof ALL_PRESET_NAMES)[number]
 
 export type WritePolicy = 'full' | 'safe'
@@ -33,12 +48,16 @@ export const WRITE_POLICY_ARGS: Record<PresetName, Record<WritePolicy, string[]>
     full: ['--yolo'],
     safe: ['--permission-mode', 'accept_edits'],
   },
+  gemini: {
+    full: ['--approval-mode', 'yolo'],
+    safe: ['--approval-mode', 'auto_edit'],
+  },
 }
 
 export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
   antigravity: {
     name: 'antigravity',
-    description: 'Strong long-context architecture planning, reasoning, and code review via agy CLI',
+    description: 'Architecture planning, UI/frontend implementation, and code review via agy CLI',
     command: 'agy',
     promptVia: 'argv',
     createTemplate: [
@@ -165,6 +184,28 @@ export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
     result: { from: 'json', path: 'result' },
     sessionIdPath: 'session_id',
   },
+  gemini: {
+    name: 'gemini',
+    description: 'Long-context code analysis, refactoring, and repo edits via Gemini CLI',
+    command: 'gemini',
+    promptVia: 'argv',
+    createTemplate: ['-p', '{{prompt}}', '--output-format', 'json', '{{accessArgs}}'],
+    resumeTemplate: [
+      '--resume',
+      '{{sessionId}}',
+      '-p',
+      '{{prompt}}',
+      '--output-format',
+      'json',
+      '{{accessArgs}}',
+    ],
+    accessArgs: {
+      readonly: ['--approval-mode', 'plan'],
+      write: [...WRITE_POLICY_ARGS.gemini.full],
+    },
+    result: { from: 'json', path: 'response' },
+    sessionIdPath: 'session_id',
+  },
 }
 
 export const DEFAULT_ROLES: RoleConfig[] = [
@@ -183,6 +224,14 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     access: 'readonly',
     description:
       'Use for: deep readonly review of plans or diffs (resumes planning slot). Avoid: editing files. Precondition: plan or workspace diff. Output: prioritized issues and fixes.',
+  },
+  {
+    name: 'agy_exec',
+    tool: 'antigravity',
+    sessionSlot: 'agy_exec',
+    access: 'write',
+    description:
+      'Use for: UI/UX design, frontend implementation, and multi-file edits via Antigravity CLI. Avoid: trivial edits or reviews. Precondition: clear goal. Output: changes and summary.',
   },
   {
     name: 'execution',
@@ -232,6 +281,14 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     description:
       'Use for: project-wide code comprehension and multi-file edits via Qoder CLI. Avoid: trivial edits or Q&A. Precondition: clear scope. Output: edits and summary.',
   },
+  {
+    name: 'gemini_exec',
+    tool: 'gemini',
+    sessionSlot: 'gemini_exec',
+    access: 'write',
+    description:
+      'Use for: long-context code analysis, multi-file edits, and refactoring via Gemini CLI. Avoid: trivial edits or Q&A. Precondition: clear goal. Output: edits and summary.',
+  },
 ]
 
 export function isPresetName(name: string): name is PresetName {
@@ -242,6 +299,7 @@ export function normalizePresetName(raw: string): string {
   const lower = raw.trim().toLowerCase()
   if (lower === 'agy') return 'antigravity'
   if (lower === 'qodercli') return 'qoder'
+  if (lower === 'gemini-cli' || lower === 'geminicli') return 'gemini'
   return lower
 }
 
@@ -280,6 +338,9 @@ export function hostToPresetName(host?: HostTarget): PresetName | undefined {
       return 'cursor'
     case 'qoder':
       return 'qoder'
+    case 'gemini':
+      return 'gemini'
+    case 'opencode':
     case 'generic':
     case undefined:
       return undefined
@@ -296,6 +357,8 @@ export function getDefaultPresetsForHost(host?: HostTarget): PresetName[] {
       return ['antigravity', 'claude']
     case 'cursor':
     case 'qoder':
+    case 'gemini':
+    case 'opencode':
     case 'generic':
     case undefined:
       return ['antigravity', 'codex', 'claude']

@@ -2,7 +2,8 @@ node_modules/
 dist/
 coverage/
 .agent-wrangler/
-docs/
+.archify/
+docs/archive/
 *.log
 .DS_Store
 Thumbs.db
