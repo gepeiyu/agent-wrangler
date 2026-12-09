@@ -438,7 +438,7 @@ async function cmdInit(opts: {
     hostTarget = normalizeHostTarget(opts.host)
     if (!hostTarget) {
       console.error(
-        `Unknown host "${opts.host}". Supported: agy, claude, codex, cursor, qoder, gemini, generic`,
+        `Unknown host "${opts.host}". Supported: agy, claude, codex, cursor, qoder, gemini, opencode, generic`,
       )
       return 1
     }
@@ -1282,7 +1282,7 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
     console.log('  1. Verify MCP registration:  opencode mcp list')
     console.log('  2. Restart OpenCode to load the updated opencode.json (MCP timeout is set to 600s).')
     console.log(
-      '  3. For long-running tasks (e.g. agy_exec UI builds), prefer wrangle_job async or keep timeout >= 600000ms.',
+      '  3. For long-running tasks (e.g. large refactors or multi-file implementations), prefer wrangle_job async or keep timeout >= 600000ms.',
     )
     return 0
   }

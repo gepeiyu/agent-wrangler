@@ -165,7 +165,7 @@ agent-wrangler policy all full
 | --- | --- | --- | --- | --- |
 | `planning` | `antigravity` | `planning` | `readonly` | Architecture design, trade-off analysis, and implementation planning |
 | `review` | `antigravity` | `planning` | `readonly` | Deep readonly code/plan review (resumes `planning` context) |
-| `agy_exec` | `antigravity` | `agy_exec` | `write` | UI/UX design, frontend implementation, and multi-file edits via `agy` |
+| `agy_exec` | `antigravity` | `agy_exec` | `write` | Multi-file code implementation, refactoring, and edits via `agy` |
 | `execution` | `codex` | `execution` | `write` | Cross-file code implementation from a clear plan |
 | `rework` | `codex` | `execution` | `write` | Targeted fixes from review feedback (resumes `execution` context) |
 | `claude_exec` | `claude` | `claude_exec` | `write` | Complex refactoring or tricky debugging (API key) |

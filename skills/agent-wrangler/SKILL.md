@@ -36,14 +36,14 @@ Before deciding to delegate in a repository:
 - **Avoid redundant self-delegation**: If the host agent already runs the same CLI/model as a configured role, prefer handling the task directly or picking a complementary tool unless you specifically need isolated context, worktree isolation, parallel execution, or readonly mode.
 - **Common delegation patterns** (depending on user configuration):
   - **Planning & deep readonly review** (e.g., `planning` / `review` sharing the `planning` slot): architecture trade-offs, design specs, and thorough diff review.
-  - **Cross-file execution, UI design & targeted rework** (e.g., `execution` / `rework` sharing the `execution` slot, or `agy_exec` / `claude_exec` / `cursor_exec` / `qoder_exec` / `gemini_exec`): concrete implementation, UI/frontend craft, and review-driven fixes.
+  - **Cross-file execution & targeted rework** (e.g., `execution` / `rework` sharing the `execution` slot, or `agy_exec` / `claude_exec` / `cursor_exec` / `qoder_exec` / `gemini_exec`): concrete multi-file implementation, refactoring, and review-driven fixes.
   - **Cross-model verification** (e.g., readonly `second_opinion`): independent sanity checks on high-risk architecture or security changes.
 
 ### 2. Isolate & Dispatch (Synchronous vs Parallel Async)
 
 External CLI agents cannot see your current host conversation history.
 
-- **Use `wrangle_agent` for single-step synchronous delegation**: Best when you need the worker result immediately before proceeding. Note that some MCP hosts enforce short default tool call timeouts (for example, OpenCode defaults to 30s unless configured higher); for multi-minute tasks such as full UI/frontend builds or large refactors, prefer `wrangle_job` async (`start` + `collect`) or ensure your host MCP timeout is raised (e.g., `600000` ms).
+- **Use `wrangle_agent` for single-step synchronous delegation**: Best when you need the worker result immediately before proceeding. Note that some MCP hosts enforce short default tool call timeouts (for example, OpenCode defaults to 30s unless configured higher); for multi-minute tasks such as large refactors or multi-file implementations, prefer `wrangle_job` async (`start` + `collect`) or ensure your host MCP timeout is raised (e.g., `600000` ms).
 - **Use `wrangle_job` for independent parallel tasks**:
   - Call `wrangle_job(action="start", role=..., workdir=..., prompt=..., isolation="worktree")` to launch concurrent workers without blocking. When `isolation: "worktree"` is used without an explicit `worktreeName`, each async job automatically allocates its own `job-<shortId>` worktree (`wrangler/job-<shortId>`) so concurrent write workers never collide.
   - Poll or wait via `wrangle_job(action="status", workdir=..., jobId=...)` or `wrangle_job(action="collect", workdir=..., jobId=..., waitMs=...)`.

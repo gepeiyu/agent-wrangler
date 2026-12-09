@@ -115,7 +115,7 @@ Enable reliable concurrent multi-worker runs across isolated worktrees without i
 Streamline per-repository onboarding, expand presets on demand, and automate GitHub + npm releases.
 
 - [x] Add `agent-wrangler init --project` to scaffold `.agent-wrangler/`, a starter `WRANGLER.md`, and `.gitignore` entries
-- [x] Add additional CLI presets and host integrations as ecosystem demand warrants (shipped Gemini CLI `gemini` worker preset + `setup gemini` host integration; OpenCode remains supported via `setup generic` / custom `tools[]`)
+- [x] Add additional CLI presets and host integrations as ecosystem demand warrants (shipped Gemini CLI `gemini` worker preset + `setup gemini`, plus `setup opencode` host integration)
 - [x] Record lightweight local run duration and summary metrics in the job/report ledger
 - [x] Add tag-triggered GitHub Release and **npm publish** workflow (enabling zero-clone `npx agent-wrangler` / `npx agent-wrangler-mcp`)
 

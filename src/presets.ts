@@ -57,7 +57,7 @@ export const WRITE_POLICY_ARGS: Record<PresetName, Record<WritePolicy, string[]>
 export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
   antigravity: {
     name: 'antigravity',
-    description: 'Architecture planning, UI/frontend implementation, and code review via agy CLI',
+    description: 'Long-context architecture planning, multi-file implementation, and code review via agy CLI',
     command: 'agy',
     promptVia: 'argv',
     createTemplate: [
@@ -231,7 +231,7 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     sessionSlot: 'agy_exec',
     access: 'write',
     description:
-      'Use for: UI/UX design, frontend implementation, and multi-file edits via Antigravity CLI. Avoid: trivial edits or reviews. Precondition: clear goal. Output: changes and summary.',
+      'Use for: multi-file code implementation, refactoring, and edits via Antigravity CLI. Avoid: trivial edits or reviews. Precondition: clear goal. Output: changes and summary.',
   },
   {
     name: 'execution',

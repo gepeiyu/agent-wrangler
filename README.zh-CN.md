@@ -159,7 +159,7 @@ agent-wrangler policy all full
 | --- | --- | --- | --- | --- |
 | `planning` | `antigravity` | `planning` | `readonly` | 复杂需求拆解、架构权衡与实现方案规划 |
 | `review` | `antigravity` | `planning` | `readonly` | 对代码改动或方案做深度只读审查（自动续接 `planning` 会话） |
-| `agy_exec` | `antigravity` | `agy_exec` | `write` | UI/UX 设计、前端实现与多文件编码修改（经 `agy`） |
+| `agy_exec` | `antigravity` | `agy_exec` | `write` | 多文件代码实现、重构与修改（经 `agy`） |
 | `execution` | `codex` | `execution` | `write` | 方案明确后的跨文件代码实现 |
 | `rework` | `codex` | `execution` | `write` | 按审查意见进行针对性整改（自动续接 `execution` 会话） |
 | `claude_exec` | `claude` | `claude_exec` | `write` | 复杂重构、棘手排障或高难度实现（API Key） |
