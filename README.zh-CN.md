@@ -43,7 +43,7 @@ flowchart TB
   L1 --> L2 --> L3
 ```
 
-> **交互式完整架构与使用指南（Archify HTML）**：在浏览器本地打开 [`docs/architecture-guide.zh-CN.html`](./docs/architecture-guide.zh-CN.html)（英文版见 [`docs/architecture-guide.html`](./docs/architecture-guide.html)），即可离线浏览 4 张交互式图表（三层系统架构、22 个源码模块目录树、同步委派与 Worktree 隔离时序、完整使用与异步并发流程——在 Viewer 中单击任意节点即可展开源码职责、参数、锁序与安全边界详解），以及 8 宿主/6 执行器对照表、MCP 与 CLI 命令速查和上手验收清单。
+> **交互式完整架构与使用指南**：通过 GitHub Pages 在线浏览 —— [**简体中文**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html) | [**English**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html)（克隆仓库后也可本地离线打开 [`docs/architecture-guide.zh-CN.html`](./docs/architecture-guide.zh-CN.html)）。内置 4 张交互式 Archify 图表（三层系统架构、22 个源码模块目录树、同步委派与 Worktree 隔离时序、完整使用与异步并发流程——在 Viewer 中单击任意节点即可展开源码职责、参数、锁序与安全边界详解），以及 8 宿主/6 执行器对照表、MCP 与 CLI 命令速查和上手验收清单。
 
 ---
 
@@ -224,7 +224,7 @@ npm run build
 npm test
 ```
 
-更多说明见 [交互式架构与使用指南](./docs/architecture-guide.zh-CN.html)、[ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+更多说明见 [交互式架构与使用指南](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html)、[ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 

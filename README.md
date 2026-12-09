@@ -45,7 +45,7 @@ flowchart TB
   L1 --> L2 --> L3
 ```
 
-> **Interactive Architecture & Usage Guide (Archify HTML)**: Open [`docs/architecture-guide.html`](./docs/architecture-guide.html) locally in any browser (or the Chinese edition [`docs/architecture-guide.zh-CN.html`](./docs/architecture-guide.zh-CN.html)) for a self-contained offline deep dive featuring 4 interactive diagrams (three-layer architecture, 22-module source tree, sync worktree sequence, and end-to-end async workflow — click any node in the Viewer to expand full module responsibilities, flags, lock ordering, and security invariants), host/policy matrices, MCP/CLI cheat sheets, and an onboarding checklist.
+> **Interactive Architecture & Usage Guide**: Browse online via GitHub Pages — [**English**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html) | [**简体中文**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html) (or open [`docs/architecture-guide.html`](./docs/architecture-guide.html) locally offline). Includes 4 interactive Archify diagrams (three-layer architecture, 22-module source tree, sync worktree sequence, and end-to-end async workflow — click any node in the Viewer to expand full module responsibilities, flags, lock ordering, and security invariants), host/policy matrices, MCP/CLI cheat sheets, and an onboarding checklist.
 
 ---
 
@@ -235,7 +235,7 @@ npm run build             # Compile to dist/
 npm test                  # Run full Vitest unit, worktree, lock, async job & MCP suite
 ```
 
-See [Interactive Architecture & Usage Guide](./docs/architecture-guide.html), [ROADMAP.md](./ROADMAP.md), [specs/README.md](./specs/README.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CHANGELOG.md](./CHANGELOG.md).
+See [Interactive Architecture & Usage Guide](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html), [ROADMAP.md](./ROADMAP.md), [specs/README.md](./specs/README.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

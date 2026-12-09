@@ -1,0 +1,2 @@
+# Exclude compiled interactive HTML guides from GitHub language statistics and default diffs
+docs/*.html linguist-documentation linguist-generated=true
