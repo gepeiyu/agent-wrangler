@@ -29,7 +29,7 @@ Every coding agent excels at different tasks — long-context architecture plann
 - **Git Worktree Isolation (Zero Silent Mutations)**: Pass `isolation: "worktree"` to run write workers in native `.agent-wrangler/worktrees/` checkouts on `wrangler/<name>` branches with accurate `git status` + `git diff --stat` verification summaries — never silently auto-committing or auto-merging.
 - **Markdown Orchestration Protocol**: Automatically injects read-only `WRANGLER.md` repository conventions on fresh sessions (never duplicated on resume, never escalating privileges) and always persists full un-truncated worker outputs to `.agent-wrangler/reports/<id>.md` while returning bounded inline summaries.
 - **Daemonless Async Parallel Jobs**: Launch concurrent workers across isolated per-job worktrees via `wrangle_job` or `agent-wrangler run --async`, backed by cross-process file locks (`.agent-wrangler/locks/`) and short-lived per-job detached wrappers that exit immediately on completion.
-- **Automatic Local CLI Detection & Per-Agent Write Policies**: `init` and `setup <host>` probe your `PATH` to enable installed CLIs automatically (excluding the host itself), and let you switch any or all built-in tools between autonomous `full` and sandboxed `safe` modes via `agent-wrangler policy`.
+- **Interactive Onboarding Wizard, Per-CLI Roles & Write Policies**: On a TTY, `init`, first-time `setup <host>`, and `configure` launch a zero-dependency interactive wizard (with automatic `config.json.bak` backup) to pick installed CLIs, choose `full`/`safe` write policies, and assign per-CLI roles and session slots — while `--yes`, `--non-interactive`, `--presets`, or non-TTY shells stay 100% automatic, and `agent-wrangler roles <list|add|edit|remove>` provides scriptable role CRUD.
 - **Zero-Shell & Directory Hardening**: Every subprocess and `git` call runs with `shell: false` (including safe Windows `.cmd` shim resolution), `workdir` and `WRANGLER.md` are `realpath`-validated against `security.allowedRoots`, and readonly roles alert on unexpected Git mutations.
 
 ---
@@ -44,8 +44,6 @@ flowchart TB
 
   L1 --> L2 --> L3
 ```
-
-> **Interactive Architecture & Usage Guide**: Browse online via GitHub Pages — [**English**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html) | [**简体中文**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html) (or open [`docs/architecture-guide.html`](./docs/architecture-guide.html) locally offline). Includes 4 interactive Archify diagrams (three-layer architecture, 22-module source tree, sync worktree sequence, and end-to-end async workflow — click any node in the Viewer to expand full module responsibilities, flags, lock ordering, and security invariants), host/policy matrices, MCP/CLI cheat sheets, and an onboarding checklist.
 
 ---
 
@@ -72,7 +70,7 @@ npm run build
 
 ### 2. One-Step Setup for Your Host
 
-`setup <host>` auto-detects installed worker CLIs on your `PATH` (excluding the host itself), creates `~/.agent-wrangler/config.json` if missing, registers (or merges) the MCP server, and installs the universal `SKILL.md`:
+On an interactive terminal (TTY), first-time `setup <host>` (or `init`) launches a step-by-step setup wizard to confirm `security.allowedRoots`, select detected local CLIs (excluding the host itself), choose per-CLI `full`/`safe` write policies, and customize roles/session slots — then registers (or merges) the MCP server and installs the universal `SKILL.md`. In CI, scripts, non-TTY shells, or when passing `--yes` / `--presets`, it runs 100% automatically without prompting:
 
 ```bash
 # Antigravity (registers via agy mcp add + installs skill)
@@ -101,13 +99,32 @@ agent-wrangler setup generic --root /path/to/projects
 ```
 
 > **Useful flags**:
+> - `--yes` (`-y`) / `--non-interactive` to skip the interactive wizard and auto-initialize (CI / scripts / non-TTY shells bypass prompts automatically)
+> - `--interactive` (`-i`) to force the interactive wizard on a TTY even when `--presets` is supplied
+> - `--reconfigure` on `setup <host>` to re-enter the interactive wizard when `config.json` already exists (otherwise existing `config.json` is preserved untouched)
 > - `--presets antigravity,codex,claude,cursor,qoder,gemini` (or `--presets all`) to override auto-detection
 > - `--write-policy full|safe|tool=policy,...` (e.g. `--write-policy safe,codex=full`)
 > - `--scope user|project|local`, `--print-only`, `--no-skill`, `--use-global-bin`
 >
 > **Open Agent Skills CLI**: You can also install the skill directly into all detected agents with `npx skills add gepeiyu/agent-wrangler -g`.
 
-### 3. Bootstrap a Repository (Optional)
+### 3. Customize Roles & Reconfigure Anytime (Optional)
+
+Edit enabled CLIs, write policies, per-CLI roles, and optional advanced defaults at any time without hand-editing JSON (all updates hot-reload automatically in `agent-wrangler-mcp`):
+
+```bash
+# Re-enter the interactive wizard (atomically backs up config.json.bak before saving)
+agent-wrangler configure
+
+# Or manage roles non-interactively via CLI (or ask your host agent conversationally via SKILL.md)
+agent-wrangler roles list
+agent-wrangler roles add api_dev --tool codex --access write --slot execution \
+  --use-for "Backend APIs" --avoid "UI styling" --precondition "Clear spec" --output "Code and tests"
+agent-wrangler roles edit api_dev --desc "Use for: REST/GraphQL APIs. Avoid: CSS. Precondition: spec. Output: code and tests."
+agent-wrangler roles remove api_dev
+```
+
+### 4. Bootstrap a Repository (Optional)
 
 Scaffold `.agent-wrangler/`, a starter `WRANGLER.md` conventions file, and an idempotent `.gitignore` entry in any repository without touching your global `~/.agent-wrangler/config.json`:
 
@@ -177,9 +194,16 @@ agent-wrangler policy all full
 ### CLI Reference
 
 ```bash
-# Global & Project Initialization
-agent-wrangler init --root /path/to/projects [--presets <list|all>] [--host <host>] [--write-policy <spec>]
+# Global & Project Initialization & Interactive Reconfiguration
+agent-wrangler init --root /path/to/projects [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--yes|-y] [--interactive|-i]
+agent-wrangler configure [--config <path>]                  # Interactive wizard to edit CLIs, policies, per-CLI roles & defaults (backs up config.json.bak)
 agent-wrangler init --project [--workdir <dir>] [--force]   # Scaffold .agent-wrangler/, WRANGLER.md, and .gitignore
+
+# Scriptable Role Management (hot-reloads in MCP without restart)
+agent-wrangler roles list [--json]
+agent-wrangler roles add <name> --tool <tool> --access <readonly|write> [--slot <slot>] --use-for "..." [--avoid "..."] [--precondition "..."] [--output "..."]
+agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc "..." | --use-for "..." ...]
+agent-wrangler roles remove <name>
 
 # Policies, Diagnostics & Testing
 agent-wrangler policy <tool|all> <full|safe>                # Switch write policy without hand-editing flags
@@ -204,7 +228,7 @@ agent-wrangler jobs prune --workdir /path/to/repo [--older-than <hours>] [--all-
 # Multi-Host Integration
 agent-wrangler mcp-config --format all                      # Print JSON, OpenCode JSON, Codex TOML, and CLI snippets
 agent-wrangler install-skill --target all                   # Install SKILL.md into standard & client skill dirs
-agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> --root /path/to/projects
+agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> --root /path/to/projects [--yes|--reconfigure]
 ```
 
 ---
@@ -235,7 +259,7 @@ npm run build             # Compile to dist/
 npm test                  # Run full Vitest unit, worktree, lock, async job & MCP suite
 ```
 
-See [Interactive Architecture & Usage Guide](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html), [ROADMAP.md](./ROADMAP.md), [specs/README.md](./specs/README.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CHANGELOG.md](./CHANGELOG.md).
+See [ROADMAP.md](./ROADMAP.md), [specs/README.md](./specs/README.md), [CONTRIBUTING.md](./CONTRIBUTING.md), and [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

@@ -1,6 +1,6 @@
 # SDD Development Workflow (`agent-wrangler`)
 
-This document defines the standard **Spec-Driven Development (SDD)** execution rules for developing `agent-wrangler` milestones (`SPEC-001` ~ `SPEC-004`). Any AI coding agent or contributor starting a development session on a spec MUST follow this workflow.
+This document defines the standard **Spec-Driven Development (SDD)** execution rules for developing `agent-wrangler` milestones (`SPEC-001` ~ `SPEC-005`). Any AI coding agent or contributor starting a development session on a spec MUST follow this workflow.
 
 ---
 
@@ -19,7 +19,7 @@ Start a new session with a single line:
 Before proposing a plan or editing any file, read:
 1. [ROADMAP.md](../ROADMAP.md) — product vision, non-goals, architectural contracts, and milestone scope.
 2. [specs/README.md](./README.md) — global invariants (`INV-01` ~ `INV-07`), dependency graph, and the normative `resolveStateDir(workdir, allowedRoots)` anchor & monorepo scoping rules.
-3. The target specification (`specs/001-*.md` ~ `specs/004-*.md`) — every `REQ-*` requirement, Edge Case, Acceptance Scenario (`GIVEN / WHEN / THEN`), and Verification Test Plan.
+3. The target specification (`specs/001-*.md` ~ `specs/005-*.md`) — every `REQ-*` requirement, Edge Case, Acceptance Scenario (`GIVEN / WHEN / THEN`), and Verification Test Plan.
 4. Existing code in `src/` and `tests/` referenced by the target spec's **Primary Modules**.
 
 ---

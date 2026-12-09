@@ -27,7 +27,7 @@
 - **Git Worktree 隔离（绝不静默提交或合并）**：传入 `isolation: "worktree"` 在 `.agent-wrangler/worktrees/` 下按分支隔离写任务，默认绑定槽位以便 `execution` -> `rework` 无缝续接，结合 `git status` + `git diff --stat` 返回准确变更统计（含未跟踪文件与主工作区脏提醒）。
 - **Markdown 编排协议（`WRANGLER.md` + 全量报告）**：首次新建会话自动注入只读 `WRANGLER.md` 项目约定（续接会话不重复注入，绝不越权）；每次执行均将完整无截断输出原子写入 `.agent-wrangler/reports/<id>.md`，同时向主代理返回定长摘要以节省上下文 Token。
 - **无守护进程并发异步任务**：通过 `wrangle_job` 或 `agent-wrangler run --async` 启动并发任务，依托跨进程文件锁（`.agent-wrangler/locks/`）与短生命周期每任务独立包装进程，支持按任务自动隔离 worktree（`job-<shortId>`）、状态巡检、等待收集与进程树取消，全程零常驻后台守护进程。
-- **本机 CLI 自动探测与逐 Agent 写权限策略**：`init` 与 `setup <host>` 自动探测 `PATH` 中已安装的 CLI（排除宿主自身）；支持通过 `--write-policy` 或 `agent-wrangler policy <tool|all> <full|safe>` 随时在全自动 `full` 与沙箱 `safe` 模式间切换。
+- **交互式引导向导、逐 CLI 角色配置与写权限策略**：在交互式终端（TTY）下，`init`、首次 `setup <host>` 与 `configure` 默认提供零外部依赖的交互式配置向导（自动原子备份 `config.json.bak`），支持按 CLI 勾选启用、配置 `full`/`safe` 写策略及角色/槽位分工；传入 `--yes`、`--non-interactive`、`--presets` 或处于非 TTY 环境时自动保持全自动静默初始化，并配套可脚本化的 `agent-wrangler roles <list|add|edit|remove>` 子命令。
 - **零 Shell 注入与目录安全加固**：全部外部 CLI 与 `git` 调用均以 `shell: false` 启动（内置 Windows `.cmd` 垫片安全解析）；`workdir` 与 `WRANGLER.md` 均经 `realpath` 严格校验 `security.allowedRoots`。
 
 ---
@@ -42,8 +42,6 @@ flowchart TB
 
   L1 --> L2 --> L3
 ```
-
-> **交互式完整架构与使用指南**：通过 GitHub Pages 在线浏览 —— [**简体中文**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html) | [**English**](https://gepeiyu.github.io/agent-wrangler/architecture-guide.html)（克隆仓库后也可本地离线打开 [`docs/architecture-guide.zh-CN.html`](./docs/architecture-guide.zh-CN.html)）。内置 4 张交互式 Archify 图表（三层系统架构、22 个源码模块目录树、同步委派与 Worktree 隔离时序、完整使用与异步并发流程——在 Viewer 中单击任意节点即可展开源码职责、参数、锁序与安全边界详解），以及 8 宿主/6 执行器对照表、MCP 与 CLI 命令速查和上手验收清单。
 
 ---
 
@@ -68,9 +66,9 @@ npm install
 npm run build
 ```
 
-### 2. 按主控宿主一键接入（自动探测 + 注册 MCP + 安装通用 Skill）
+### 2. 按主控宿主一键接入（交互向导 / 自动探测 + 注册 MCP + 安装通用 Skill）
 
-`setup <host>` 在尚未创建配置文件时会自动探测本机 `PATH` 已安装的 CLI 并排除宿主自身，随时可用 `--presets` 与 `--write-policy` 覆盖：
+在交互式终端（TTY）下，首次运行 `setup <host>`（或 `init`）会自动进入交互式配置向导，引导确认工作区白名单、勾选已探测到的本机 CLI（自动排除宿主自身）、逐 CLI 选择 `full`/`safe` 写策略并自定义角色与槽位，随后自动注册/合并 MCP 并安装通用 `SKILL.md`；在 CI、脚本、非 TTY 环境或传入 `--yes` / `--presets` 时则保持 100% 静默自动初始化：
 
 ```powershell
 # 1. Antigravity (agy) 作为主控
@@ -99,13 +97,32 @@ agent-wrangler setup generic --root C:\git
 ```
 
 > **常用参数**：
+> - `--yes`（`-y`）/ `--non-interactive` 跳过交互向导直接自动初始化（CI / 脚本 / 非 TTY 终端自动跳过交互）
+> - `--interactive`（`-i`）在 TTY 下强制进入交互向导（即便同时指定了 `--presets`）
+> - `setup <host> --reconfigure` 在已有 `config.json` 时重新进入交互向导编辑（默认完整保留已有配置不动）
 > - `--presets antigravity,codex,claude,cursor,qoder,gemini`（或 `--presets all`）显式指定预设
 > - `--write-policy full|safe|tool=policy,...`（例如 `--write-policy safe,codex=full`）逐工具控制写权限策略
 > - `--scope user|project|local`、`--print-only`、`--no-skill`、`--use-global-bin`
 >
 > **开放 Skill CLI 安装**：也可以直接执行 `npx skills add gepeiyu/agent-wrangler -g`。
 
-### 3. 一键初始化单仓库脚手架（可选）
+### 3. 随时调整角色分工与重新配置（可选）
+
+无需手改 `config.json`，可随时通过交互向导、`roles` 命令或直接向主控 Agent 对话（通过 `SKILL.md`）调整各 CLI 的角色分工，MCP 侧自动按文件变更热重载（无需重启宿主）：
+
+```powershell
+# 重新进入交互式向导编辑配置（覆盖前自动原子备份 config.json.bak）
+agent-wrangler configure
+
+# 通过 CLI 非交互管理角色
+agent-wrangler roles list
+agent-wrangler roles add api_dev --tool codex --access write --slot execution `
+  --use-for "Backend APIs" --avoid "UI styling" --precondition "Clear spec" --output "Code and tests"
+agent-wrangler roles edit api_dev --desc "Use for: REST/GraphQL APIs. Avoid: CSS. Precondition: spec. Output: code and tests."
+agent-wrangler roles remove api_dev
+```
+
+### 4. 一键初始化单仓库脚手架（可选）
 
 在任意项目仓库中幂等创建 `.agent-wrangler/`、初始 `WRANGLER.md` 约定模板，并自动补全 `.gitignore`（不改动全局 `~/.agent-wrangler/config.json`）：
 
@@ -173,9 +190,16 @@ agent-wrangler policy all full
 ## 常用 CLI 命令
 
 ```powershell
-# 全局与项目级初始化
-agent-wrangler init --root C:\git [--presets <list|all>] [--host <host>] [--write-policy <spec>]
+# 全局初始化、交互式重新配置与项目级脚手架
+agent-wrangler init --root C:\git [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--yes|-y] [--interactive|-i]
+agent-wrangler configure [--config <path>]                           # 交互式编辑启用 CLI、写策略、逐 CLI 角色与高级默认项（自动备份 config.json.bak）
 agent-wrangler init --project [--workdir C:\git\my-repo] [--force]   # 脚手架生成 .agent-wrangler/、WRANGLER.md 与 .gitignore
+
+# 可脚本化角色管理（MCP 侧按 mtime 自动热重载，无需重启宿主）
+agent-wrangler roles list [--json]
+agent-wrangler roles add <name> --tool <tool> --access <readonly|write> [--slot <slot>] --use-for "..." [--avoid "..."] [--precondition "..."] [--output "..."]
+agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc "..." | --use-for "..." ...]
+agent-wrangler roles remove <name>
 
 # 写策略、诊断与端到端探测
 agent-wrangler policy <tool|all> <full|safe>                         # 随时切换单个或全部工具的写权限策略
@@ -200,7 +224,7 @@ agent-wrangler jobs prune --workdir C:\git\my-repo [--older-than <hours>] [--all
 # 多宿主集成
 agent-wrangler mcp-config --format all                               # 导出 JSON / OpenCode JSON / Codex TOML / CLI 注册命令
 agent-wrangler install-skill --target all --scope user               # 安装通用 Skill 到全部宿主目录
-agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> --root C:\git
+agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> --root C:\git [--yes|--reconfigure]
 ```
 
 ---
@@ -224,7 +248,7 @@ npm run build
 npm test
 ```
 
-更多说明见 [交互式架构与使用指南](https://gepeiyu.github.io/agent-wrangler/architecture-guide.zh-CN.html)、[ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+更多说明见 [ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 

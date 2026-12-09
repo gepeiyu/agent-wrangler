@@ -59,7 +59,19 @@ import {
 } from './job-store.js'
 import { probeToolBinary, testToolRoundtrip } from './probe.js'
 import { spawnCli } from './process.js'
-import type { IsolationMode, JobRecord, WrangleOutput } from './types.js'
+import {
+  addRoleToConfig,
+  composeRoleDescription,
+  editRoleInConfig,
+  removeRoleFromConfig,
+  type RoleEditPatch,
+} from './roles.js'
+import type { Access, IsolationMode, JobRecord, RawWranglerConfig, ToolConfig, WrangleOutput } from './types.js'
+import {
+  runConfigWizard,
+  shouldRunInteractiveWizard,
+  type WizardCommand,
+} from './wizard.js'
 import { resolveWorkdir } from './workdir.js'
 import { cleanupWorktree, diffWorktree, listWorktrees } from './worktree.js'
 import { executeWrangle } from './wrangler.js'
@@ -68,8 +80,13 @@ function printHelp(): void {
   console.log(`agent-wrangler CLI
 
 Usage:
-  agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--config <path>]
+  agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--yes|-y] [--non-interactive] [--interactive|-i] [--config <path>]
   agent-wrangler init --project [--workdir <dir>] [--force]
+  agent-wrangler configure [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--config <path>]
+  agent-wrangler roles list [--json] [--config <path>]
+  agent-wrangler roles add <name> --tool <tool> --access <readonly|write> [--slot <slot>] (--desc <text> | --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>]) [--config <path>]
+  agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc <text> | --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>]] [--config <path>]
+  agent-wrangler roles remove <name> [--config <path>]
   agent-wrangler policy <tool|all> <full|safe> [--config <path>]
   agent-wrangler check [--config <path>]
   agent-wrangler test <toolName> [--config <path>]
@@ -85,10 +102,12 @@ Usage:
   agent-wrangler worktree cleanup <name> --workdir <dir> [--force] [--keep-branch] [--config <path>]
   agent-wrangler mcp-config [--format json|toml|opencode|cli|all] [--use-global-bin] [--scope user|project|local] [--config <path>]
   agent-wrangler install-skill [--target agents|agy|claude|codex|cursor|qoder|gemini|opencode|all] [--dir <path>] [--scope user|project]
-  agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
+  agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--yes|-y] [--non-interactive] [--interactive|-i] [--reconfigure] [--scope user|project|local] [--no-skill] [--print-only] [--use-global-bin] [--config <path>]
 
 Commands:
-  init           Auto-detect installed CLIs to create config.json, or scaffold project files with --project
+  init           Create config.json (interactive wizard on TTY by default; auto-detect with --yes/--presets/non-TTY), or scaffold project files with --project
+  configure      Interactive wizard to edit enabled CLIs, write policies, per-CLI roles, and defaults (backs up config.json.bak)
+  roles          List, add, edit, or remove configured roles non-interactively
   policy         Switch a built-in tool (or all built-in tools) between "full" and "safe" write policy
   check          Validate config.json and probe configured CLI binaries (--version)
   test           Run isolated create + resume memory roundtrip test for one tool
@@ -98,7 +117,7 @@ Commands:
   worktree       List, inspect diffs, or clean up managed git worktrees under .agent-wrangler/worktrees/
   mcp-config     Print ready-to-use MCP config snippets (JSON, Codex TOML, CLI commands) for any host/harness
   install-skill  Install the universal agent-wrangler SKILL.md into standard or host-specific skill directories
-  setup          One-step setup for a host: init config (if missing), register/print MCP, and install Skill
+  setup          One-step setup for a host: init config (wizard on first TTY run, or --reconfigure), register/print MCP, and install Skill
 
 Write Policy (--write-policy):
   full (default)  Autonomous headless write flags (prevents non-interactive approval stalls)
@@ -120,6 +139,14 @@ interface ParsedCliFlags {
   format?: string
   scope?: string
   role?: string
+  tool?: string
+  access?: string
+  slot?: string
+  desc?: string
+  useFor?: string
+  avoid?: string
+  precondition?: string
+  output?: string
   workdir?: string
   prompt?: string
   isolation?: string
@@ -129,6 +156,11 @@ interface ParsedCliFlags {
   jobId?: string
   timeoutMs?: string
   olderThan?: string
+  yes: boolean
+  nonInteractive: boolean
+  interactive: boolean
+  reconfigure: boolean
+  json: boolean
   asyncRun: boolean
   activeOnly: boolean
   terminalOnly: boolean
@@ -160,6 +192,14 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   let format: string | undefined
   let scope: string | undefined
   let role: string | undefined
+  let tool: string | undefined
+  let access: string | undefined
+  let slot: string | undefined
+  let desc: string | undefined
+  let useFor: string | undefined
+  let avoid: string | undefined
+  let precondition: string | undefined
+  let output: string | undefined
   let workdir: string | undefined
   let prompt: string | undefined
   let isolation: string | undefined
@@ -169,6 +209,11 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   let jobId: string | undefined
   let timeoutMs: string | undefined
   let olderThan: string | undefined
+  let yes = false
+  let nonInteractive = false
+  let interactive = false
+  let reconfigure = false
+  let json = false
   let asyncRun = false
   let activeOnly = false
   let terminalOnly = false
@@ -233,6 +278,22 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       scope = consumeValue(arg)
     } else if (arg === '--role') {
       role = consumeValue(arg)
+    } else if (arg === '--tool') {
+      tool = consumeValue(arg)
+    } else if (arg === '--access') {
+      access = consumeValue(arg)
+    } else if (arg === '--slot') {
+      slot = consumeValue(arg)
+    } else if (arg === '--desc') {
+      desc = consumeValue(arg)
+    } else if (arg === '--use-for') {
+      useFor = consumeValue(arg)
+    } else if (arg === '--avoid') {
+      avoid = consumeValue(arg)
+    } else if (arg === '--precondition') {
+      precondition = consumeValue(arg)
+    } else if (arg === '--output') {
+      output = consumeValue(arg)
     } else if (arg === '--workdir') {
       const val = consumeValue(arg)
       if (val !== undefined) workdir = path.resolve(val)
@@ -252,6 +313,16 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       timeoutMs = consumeValue(arg)
     } else if (arg === '--older-than') {
       olderThan = consumeValue(arg)
+    } else if (arg === '--yes' || arg === '-y') {
+      yes = true
+    } else if (arg === '--non-interactive') {
+      nonInteractive = true
+    } else if (arg === '--interactive' || arg === '-i') {
+      interactive = true
+    } else if (arg === '--reconfigure') {
+      reconfigure = true
+    } else if (arg === '--json') {
+      json = true
     } else if (arg === '--async') {
       asyncRun = true
     } else if (arg === '--active') {
@@ -284,6 +355,11 @@ function parseFlags(argv: string[]): ParsedCliFlags {
         positional: [],
         roots: [],
         presets: [],
+        yes: false,
+        nonInteractive: false,
+        interactive: false,
+        reconfigure: false,
+        json: false,
         asyncRun: false,
         activeOnly: false,
         terminalOnly: false,
@@ -321,6 +397,14 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     format,
     scope,
     role,
+    tool,
+    access,
+    slot,
+    desc,
+    useFor,
+    avoid,
+    precondition,
+    output,
     workdir,
     prompt,
     isolation,
@@ -330,6 +414,11 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     jobId,
     timeoutMs,
     olderThan,
+    yes,
+    nonInteractive,
+    interactive,
+    reconfigure,
+    json,
     asyncRun,
     activeOnly,
     terminalOnly,
@@ -419,6 +508,20 @@ async function cmdInitProject(opts: { workdir?: string; force: boolean }): Promi
   return 0
 }
 
+function isInteractiveTTY(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY)
+}
+
+function validateExplicitPresets(explicitPresets: readonly string[]): string | undefined {
+  if (explicitPresets.length === 0) return undefined
+  const expanded = expandPresetNames(explicitPresets)
+  const unknown = expanded.filter((p) => !(p in TOOL_PRESETS))
+  if (unknown.length > 0) {
+    return `Unknown preset(s): ${unknown.join(', ')}. Available: ${ALL_PRESET_NAMES.join(', ')}, all`
+  }
+  return undefined
+}
+
 async function cmdInit(opts: {
   configPath?: string
   roots: string[]
@@ -428,6 +531,11 @@ async function cmdInit(opts: {
   project?: boolean
   workdir?: string
   force?: boolean
+  yes?: boolean
+  nonInteractive?: boolean
+  interactive?: boolean
+  printOnly?: boolean
+  wizardCommand?: WizardCommand
 }): Promise<number> {
   if (opts.project) {
     return cmdInitProject({ workdir: opts.workdir, force: Boolean(opts.force) })
@@ -446,15 +554,64 @@ async function cmdInit(opts: {
 
   let defaultPolicy: WritePolicy = 'full'
   let writePolicies: WritePolicyMap = {}
+  let explicitDefaultPolicy: WritePolicy | undefined
   if (opts.writePolicy) {
     try {
       const parsed = parseWritePolicySpec(opts.writePolicy)
+      explicitDefaultPolicy = parsed.defaultPolicy
       defaultPolicy = parsed.defaultPolicy ?? 'full'
       writePolicies = parsed.perTool
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err))
       return 1
     }
+  }
+
+  const presetErr = validateExplicitPresets(opts.presets)
+  if (presetErr) {
+    console.error(presetErr)
+    return 1
+  }
+
+  const tty = isInteractiveTTY()
+  if (opts.interactive && !tty) {
+    console.error(
+      'Cannot run interactive wizard (--interactive) without a TTY. In non-interactive environments, use --yes, --presets, "agent-wrangler roles", or "agent-wrangler policy".',
+    )
+    return 1
+  }
+
+  const useWizard = shouldRunInteractiveWizard({
+    command: opts.wizardCommand ?? 'init',
+    isTTY: tty,
+    yes: opts.yes,
+    nonInteractive: opts.nonInteractive,
+    interactive: opts.interactive,
+    printOnly: opts.printOnly,
+    project: opts.project,
+    hasExplicitPresets: opts.presets.length > 0,
+    configExists: false,
+  })
+
+  if (useWizard) {
+    const resolvedPath = await resolveConfigPath(opts.configPath)
+    let existingConfig: RawWranglerConfig | undefined
+    if (await fileExists(resolvedPath)) {
+      const loaded = await loadConfig(resolvedPath)
+      existingConfig = loaded.raw
+    }
+    const result = await runConfigWizard({
+      mode: opts.wizardCommand ?? 'init',
+      configPath: resolvedPath,
+      existingConfig,
+      backupExisting: Boolean(existingConfig),
+      host: hostTarget,
+      initialRoots: opts.roots,
+      initialPresets: opts.presets,
+      defaultWritePolicy: explicitDefaultPolicy,
+      writePolicies,
+    })
+    return result.saved ? 0 : 1
   }
 
   const presetRes = await resolvePresetsForInit(opts.presets, hostTarget)
@@ -489,6 +646,264 @@ async function cmdInit(opts: {
   console.log(`Roles: ${raw.roles.map((r) => `${r.name}(${r.tool}/${r.access})`).join(', ')}`)
   console.log(`Allowed roots: ${raw.security.allowedRoots.join(', ')}`)
   for (const w of warnings) {
+    console.warn(`Warning: ${w}`)
+  }
+  return 0
+}
+
+async function cmdConfigure(opts: ParsedCliFlags): Promise<number> {
+  const tty = isInteractiveTTY()
+  if (!tty) {
+    console.error(
+      'agent-wrangler configure requires an interactive TTY. In non-interactive environments, use "agent-wrangler init --yes", "agent-wrangler roles <list|add|edit|remove>", or "agent-wrangler policy <tool|all> <full|safe>".',
+    )
+    return 1
+  }
+  if (opts.yes || opts.nonInteractive) {
+    console.error(
+      'agent-wrangler configure is interactive-only and cannot be combined with --yes or --non-interactive. Use "agent-wrangler init --yes", "agent-wrangler roles", or "agent-wrangler policy" instead.',
+    )
+    return 1
+  }
+
+  let explicitDefaultPolicy: WritePolicy | undefined
+  let writePolicies: WritePolicyMap = {}
+  if (opts.writePolicy) {
+    try {
+      const parsed = parseWritePolicySpec(opts.writePolicy)
+      explicitDefaultPolicy = parsed.defaultPolicy
+      writePolicies = parsed.perTool
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err))
+      return 1
+    }
+  }
+
+  const presetErr = validateExplicitPresets(opts.presets)
+  if (presetErr) {
+    console.error(presetErr)
+    return 1
+  }
+
+  const configPath = await resolveConfigPath(opts.configPath)
+  let existingConfig: RawWranglerConfig | undefined
+  if (await fileExists(configPath)) {
+    const loaded = await loadConfig(configPath)
+    existingConfig = loaded.raw
+  }
+
+  const res = await runConfigWizard({
+    mode: 'configure',
+    configPath,
+    existingConfig,
+    backupExisting: true,
+    initialRoots: opts.roots,
+    initialPresets: opts.presets,
+    defaultWritePolicy: explicitDefaultPolicy,
+    writePolicies,
+  })
+  return res.saved ? 0 : 1
+}
+
+function resolveConfiguredToolName(tools: readonly ToolConfig[], rawTool: string): string {
+  const trimmed = rawTool.trim()
+  if (tools.some((t) => t.name === trimmed)) return trimmed
+  const normalized = normalizePresetName(trimmed)
+  if (tools.some((t) => t.name === normalized)) return normalized
+  return trimmed
+}
+
+function printRolesUsage(): void {
+  console.error(
+    'Usage:\n' +
+      '  agent-wrangler roles list [--json] [--config <path>]\n' +
+      '  agent-wrangler roles add <name> --tool <tool> --access <readonly|write> [--slot <slot>] (--desc <text> | --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>]) [--config <path>]\n' +
+      '  agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc <text> | --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>]] [--config <path>]\n' +
+      '  agent-wrangler roles remove <name> [--config <path>]',
+  )
+}
+
+async function cmdRoles(opts: ParsedCliFlags): Promise<number> {
+  const action = opts.positional[0]
+  const roleName = opts.positional[1]
+
+  if (!action || !['list', 'add', 'edit', 'remove'].includes(action)) {
+    printRolesUsage()
+    return 1
+  }
+
+  if (action === 'list') {
+    const loaded = await loadConfig(opts.configPath)
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            configPath: loaded.configPath,
+            roles: loaded.config.roles,
+          },
+          null,
+          2,
+        ),
+      )
+      return 0
+    }
+    console.log(`Config: ${loaded.configPath}`)
+    for (const r of loaded.config.roles) {
+      console.log(`  - ${r.name}  tool=${r.tool}  access=${r.access}  slot=${r.sessionSlot}`)
+      console.log(`    ${r.description}`)
+    }
+    return 0
+  }
+
+  if (!roleName) {
+    printRolesUsage()
+    return 1
+  }
+
+  if (action === 'remove') {
+    const loaded = await loadConfig(opts.configPath)
+    const nextRaw = removeRoleFromConfig(loaded.raw, roleName)
+    const saved = await saveConfig(nextRaw, loaded.configPath)
+    console.log(`Removed role "${roleName.trim()}" from ${saved.configPath}.`)
+    return 0
+  }
+
+  const hasDesc = opts.desc !== undefined
+  const hasStructured =
+    opts.useFor !== undefined ||
+    opts.avoid !== undefined ||
+    opts.precondition !== undefined ||
+    opts.output !== undefined
+
+  if (hasDesc && hasStructured) {
+    console.error(
+      'Ambiguous description flags: provide either --desc <text> OR --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>], not both.',
+    )
+    return 1
+  }
+
+  if (action === 'add') {
+    if (!opts.tool || !opts.access) {
+      printRolesUsage()
+      return 1
+    }
+    const access = opts.access.trim().toLowerCase()
+    if (access !== 'readonly' && access !== 'write') {
+      console.error(`Invalid --access "${opts.access}". Expected "readonly" or "write".`)
+      return 1
+    }
+    if (!hasDesc && !opts.useFor) {
+      console.error(
+        'Missing role description: provide either --desc <text> or --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>].',
+      )
+      return 1
+    }
+
+    const description = hasDesc
+      ? opts.desc!.trim()
+      : composeRoleDescription({
+          useFor: opts.useFor!,
+          avoid: opts.avoid,
+          precondition: opts.precondition,
+          output: opts.output,
+        })
+
+    const loaded = await loadConfig(opts.configPath)
+    const toolName = resolveConfiguredToolName(loaded.raw.tools, opts.tool)
+    const sessionSlot = opts.slot !== undefined ? opts.slot.trim() : roleName.trim()
+
+    const nextRaw = addRoleToConfig(loaded.raw, {
+      name: roleName.trim(),
+      tool: toolName,
+      access,
+      sessionSlot,
+      description,
+    })
+    const saved = await saveConfig(nextRaw, loaded.configPath)
+    console.log(
+      `Added role "${roleName.trim()}" (${toolName}/${access}, slot=${sessionSlot}) in ${saved.configPath}.`,
+    )
+    const hints = lintDescriptions(nextRaw)
+    if (hints.length > 0) {
+      console.log('--- Description Lint Hints ---')
+      for (const h of hints) {
+        console.log(`[${h.level.toUpperCase()}] ${h.path}: ${h.message}`)
+      }
+    }
+    for (const w of saved.warnings) {
+      console.warn(`Warning: ${w}`)
+    }
+    return 0
+  }
+
+  // edit
+  if (hasStructured && opts.useFor === undefined) {
+    console.error(
+      'Missing --use-for <text>: --avoid, --precondition, and --output require --use-for.',
+    )
+    return 1
+  }
+
+  let parsedAccess: Access | undefined
+  if (opts.access !== undefined) {
+    const lowered = opts.access.trim().toLowerCase()
+    if (lowered !== 'readonly' && lowered !== 'write') {
+      console.error(`Invalid --access "${opts.access}". Expected "readonly" or "write".`)
+      return 1
+    }
+    parsedAccess = lowered
+  }
+
+  let description: string | undefined
+  if (hasDesc) {
+    description = opts.desc!.trim()
+  } else if (opts.useFor !== undefined) {
+    description = composeRoleDescription({
+      useFor: opts.useFor,
+      avoid: opts.avoid,
+      precondition: opts.precondition,
+      output: opts.output,
+    })
+  }
+
+  if (
+    opts.tool === undefined &&
+    parsedAccess === undefined &&
+    opts.slot === undefined &&
+    description === undefined
+  ) {
+    console.error(
+      'No fields specified to edit. Provide at least one of --tool, --access, --slot, --desc, or --use-for.',
+    )
+    return 1
+  }
+
+  const loaded = await loadConfig(opts.configPath)
+  const patch: RoleEditPatch = {}
+  if (opts.tool !== undefined) {
+    patch.tool = resolveConfiguredToolName(loaded.raw.tools, opts.tool)
+  }
+  if (parsedAccess !== undefined) {
+    patch.access = parsedAccess
+  }
+  if (opts.slot !== undefined) {
+    patch.sessionSlot = opts.slot.trim()
+  }
+  if (description !== undefined) {
+    patch.description = description
+  }
+
+  const nextRaw = editRoleInConfig(loaded.raw, roleName, patch)
+  const saved = await saveConfig(nextRaw, loaded.configPath)
+  console.log(`Updated role "${roleName.trim()}" in ${saved.configPath}.`)
+  const hints = lintDescriptions(nextRaw)
+  if (hints.length > 0) {
+    console.log('--- Description Lint Hints ---')
+    for (const h of hints) {
+      console.log(`[${h.level.toUpperCase()}] ${h.path}: ${h.message}`)
+    }
+  }
+  for (const w of saved.warnings) {
     console.warn(`Warning: ${w}`)
   }
   return 0
@@ -1026,6 +1441,14 @@ async function ensureConfigForSetup(
   opts: ParsedCliFlags,
   host: HostTarget,
 ): Promise<{ ok: true; configPath: string } | { ok: false; code: number }> {
+  const tty = isInteractiveTTY()
+  if ((opts.interactive || opts.reconfigure) && !tty && !opts.printOnly) {
+    console.error(
+      `Cannot run interactive setup (${opts.reconfigure ? '--reconfigure' : '--interactive'}) without a TTY. Use --yes, "agent-wrangler roles", or "agent-wrangler policy" in non-interactive shells.`,
+    )
+    return { ok: false, code: 1 }
+  }
+
   let configPath = await resolveConfigPath(opts.configPath)
   if (!(await fileExists(configPath))) {
     if (opts.printOnly) {
@@ -1045,10 +1468,59 @@ async function ensureConfigForSetup(
       presets: opts.presets,
       host,
       writePolicy: opts.writePolicy,
+      yes: opts.yes,
+      nonInteractive: opts.nonInteractive,
+      interactive: opts.interactive,
+      printOnly: opts.printOnly,
+      wizardCommand: 'setup',
     })
     if (initCode !== 0) return { ok: false, code: initCode }
     configPath = await resolveConfigPath(opts.configPath)
     return { ok: true, configPath }
+  }
+
+  if (opts.reconfigure) {
+    if (opts.printOnly) {
+      console.log(`Using existing config (reconfigure skipped under --print-only): ${configPath}`)
+      return { ok: true, configPath }
+    }
+    if (opts.yes || opts.nonInteractive) {
+      console.error(
+        '--reconfigure requires an interactive wizard and cannot be combined with --yes or --non-interactive. Use "agent-wrangler roles" or "agent-wrangler policy" instead.',
+      )
+      return { ok: false, code: 1 }
+    }
+    let explicitDefaultPolicy: WritePolicy | undefined
+    let writePolicies: WritePolicyMap = {}
+    if (opts.writePolicy) {
+      try {
+        const parsed = parseWritePolicySpec(opts.writePolicy)
+        explicitDefaultPolicy = parsed.defaultPolicy
+        writePolicies = parsed.perTool
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err))
+        return { ok: false, code: 1 }
+      }
+    }
+    const presetErr = validateExplicitPresets(opts.presets)
+    if (presetErr) {
+      console.error(presetErr)
+      return { ok: false, code: 1 }
+    }
+    const loaded = await loadConfig(configPath)
+    const res = await runConfigWizard({
+      mode: 'setup',
+      configPath: loaded.configPath,
+      existingConfig: loaded.raw,
+      backupExisting: true,
+      host,
+      initialRoots: opts.roots,
+      initialPresets: opts.presets,
+      defaultWritePolicy: explicitDefaultPolicy,
+      writePolicies,
+    })
+    if (!res.saved) return { ok: false, code: 1 }
+    return { ok: true, configPath: res.configPath }
   }
 
   const loaded = await loadConfig(configPath)
@@ -1150,7 +1622,7 @@ async function registerCliHostMcp(
 async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Promise<number> {
   if (!rawHost) {
     console.error(
-      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--scope user|project|local] [--no-skill] [--print-only]',
+      'Usage: agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--yes|-y] [--non-interactive] [--interactive|-i] [--reconfigure] [--scope user|project|local] [--no-skill] [--print-only]',
     )
     return 1
   }
@@ -1322,6 +1794,12 @@ async function main(): Promise<void> {
       return
     case 'init':
       process.exitCode = await cmdInit(parsed)
+      return
+    case 'configure':
+      process.exitCode = await cmdConfigure(parsed)
+      return
+    case 'roles':
+      process.exitCode = await cmdRoles(parsed)
       return
     case 'policy':
       process.exitCode = await cmdPolicy(parsed.positional[0], parsed.positional[1], parsed.configPath)

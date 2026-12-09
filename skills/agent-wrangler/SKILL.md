@@ -88,3 +88,20 @@ Every `wrangle_agent` and `wrangle_job` (`collect`) response begins with a metad
 - **`worktree=...` / `branch=...` / `changed=...` / `commits=...`**: Indicates the isolated worktree checkout, branch, changed file count (including untracked files), and commits ahead of `baseRef`.
 - **`[notice] Main working tree has uncommitted changes...`**: The new worktree branched from `baseRef` (`HEAD`) and does not include uncommitted edits from your main working tree.
 - **`[warning] Readonly role ... modified workspace files`**: A readonly role unexpectedly mutated files in the git working tree. Inspect `git status` and `git diff` immediately to decide whether to keep or revert the changes.
+
+## Guided Role Configuration (Conversational Setup)
+
+When the user asks to configure, customize, or clarify which local CLI handles which kind of work (for example, assigning specialized roles, read/write boundaries, or shared session slots across OpenCode, Antigravity, Claude Code, Cursor, Qoder, Gemini CLI, or custom CLIs), follow this lightweight conversational workflow instead of asking them to hand-edit JSON:
+
+1. **Inspect current configuration**: Call `wrangle_list_roles` to view the active config path, enabled CLIs, existing roles, permissions, and session slots.
+2. **Clarify per-CLI intent with the user**:
+   - Which enabled CLI(s) should be used (and whether any tool should use `full` vs `safe` write policy).
+   - For each role: what it should handle (`Use for`), what it should avoid (`Avoid`), prerequisites (`Precondition`), expected output (`Output`), and whether it needs `readonly` or `write` access.
+   - Whether follow-up roles (such as implementation -> rework or planning -> review) should share a `sessionSlot` on the same `(tool, access)` pair to preserve context.
+3. **Apply changes safely via CLI & verify**:
+   - Add, update, or remove roles non-interactively with:
+     - `agent-wrangler roles add <name> --tool <tool> --access <readonly|write> [--slot <slot>] --use-for "..." --avoid "..." --precondition "..." --output "..."`
+     - `agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc "..." | --use-for "..." ...]`
+     - `agent-wrangler roles remove <name>`
+   - Adjust write policies with `agent-wrangler policy <tool|all> <full|safe>`, or guide the user to run the interactive wizard (`agent-wrangler configure` or `agent-wrangler setup <host> --reconfigure`) in a TTY terminal.
+   - Because `agent-wrangler-mcp` hot-reloads `config.json` automatically on `mtime` changes, no host restart is required — verify immediately with `wrangle_check` and `agent-wrangler preview`.

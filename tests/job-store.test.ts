@@ -465,10 +465,26 @@ describe('SPEC-003 Daemonless Async Jobs (REQ-JOB-02 .. REQ-JOB-06 & Scenarios J
     }, 10_000)
 
     expect(runningJob!.wrapperPid).toBeTruthy()
-    // Forcibly terminate wrapper tree externally (simulating kill -9 / taskkill /F)
-    await killPidTree(runningJob!.wrapperPid!)
-    if (runningJob!.workerPid && isPidAlive(runningJob!.workerPid)) {
-      await killPidTree(runningJob!.workerPid)
+    // Forcibly terminate wrapper tree externally (simulating uncatchable SIGKILL / taskkill /F crash;
+    // avoid sending catchable SIGTERM on POSIX because the wrapper treats SIGTERM as graceful cancel).
+    if (process.platform === 'win32') {
+      await killPidTree(runningJob!.wrapperPid!)
+      if (runningJob!.workerPid && isPidAlive(runningJob!.workerPid)) {
+        await killPidTree(runningJob!.workerPid)
+      }
+    } else {
+      for (const pid of [runningJob!.wrapperPid!, runningJob!.workerPid]) {
+        if (!pid || !isPidAlive(pid)) continue
+        try {
+          process.kill(-pid, 'SIGKILL')
+        } catch {
+          try {
+            process.kill(pid, 'SIGKILL')
+          } catch {
+            // Already exited
+          }
+        }
+      }
     }
     await waitForCondition(async () => !isPidAlive(runningJob!.wrapperPid!), 5_000)
 

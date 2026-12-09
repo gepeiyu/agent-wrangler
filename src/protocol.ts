@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { lstat, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { STATE_DIR_NAME } from './session-store.js'
@@ -167,8 +168,22 @@ export function summarizeProjectConventions(
   }
 }
 
+function tryRealpathSync(targetPath: string): string {
+  try {
+    return realpathSync.native(targetPath)
+  } catch {
+    try {
+      return realpathSync(targetPath)
+    } catch {
+      return path.resolve(targetPath)
+    }
+  }
+}
+
 export function formatWranglerMdRelativePath(workdir: string, filePath: string): string {
-  const rel = path.relative(workdir, filePath)
+  const canonicalWorkdir = tryRealpathSync(workdir)
+  const canonicalFile = tryRealpathSync(filePath)
+  const rel = path.relative(canonicalWorkdir, canonicalFile)
   if (!rel || path.isAbsolute(rel)) {
     return path.basename(filePath)
   }

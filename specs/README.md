@@ -1,4 +1,4 @@
-# Agent Wrangler SDD Specifications (`v0.4.2` -> `v0.5.0`)
+# Agent Wrangler SDD Specifications (`v0.4.2` -> `v0.5.1`)
 
 This directory contains the **Spec-Driven Development (SDD)** specifications for `agent-wrangler`, decomposing [ROADMAP.md](../ROADMAP.md) into normative, independently verifiable contracts before implementation.
 
@@ -35,6 +35,7 @@ The following invariants apply to **all** specifications in this directory witho
 | [002-markdown-protocol.md](./002-markdown-protocol.md) | `v0.4.3` | Markdown Orchestration Protocol (`WRANGLER.md` & Reports) | `REQ-MD-01` ~ `REQ-MD-06` | `src/protocol.ts`, `src/reports.ts`, `src/run-tool.ts`, `src/wrangler.ts`, `src/config.ts`, `skills/agent-wrangler/SKILL.md` | Implemented |
 | [003-daemonless-async-jobs.md](./003-daemonless-async-jobs.md) | `v0.4.4` | Cross-Process File Locking & Daemonless Async Parallel Jobs | `REQ-JOB-01` ~ `REQ-JOB-06` | `src/file-lock.ts`, `src/session-store.ts`, `src/job-store.ts`, `src/job-runner.ts`, `src/mcp.ts`, `src/cli.ts` | Implemented |
 | [004-bootstrap-ecosystem-release.md](./004-bootstrap-ecosystem-release.md) | `v0.4.5` & `v0.5.0` | Project Bootstrap, Ecosystem Presets, Metrics & Release Automation | `REQ-OPS-01` ~ `REQ-OPS-04`, `REQ-REL-01` ~ `REQ-REL-02` | `src/bootstrap.ts`, `src/cli.ts`, `src/presets.ts`, `src/integrations.ts`, `src/job-store.ts`, `config.schema.json`, `.github/workflows/release.yml`, `README*.md` | Implemented |
+| [005-interactive-onboarding-and-roles.md](./005-interactive-onboarding-and-roles.md) | `v0.5.1` | Interactive Onboarding Wizard, Per-CLI Role Configuration & `roles` CLI | `REQ-CFG-01` ~ `REQ-CFG-06` | `src/roles.ts`, `src/wizard.ts`, `src/config.ts`, `src/cli.ts`, `src/index.ts`, `skills/agent-wrangler/SKILL.md`, `README*.md` | Implemented |
 
 ---
 
@@ -46,16 +47,19 @@ flowchart LR
   S002["SPEC-002 (v0.4.3)\nWRANGLER.md &\nAlways-Persisted Reports"]
   S003["SPEC-003 (v0.4.4)\nCross-Process Locks &\nDaemonless Async Jobs"]
   S004["SPEC-004 (v0.4.5 / v0.5.0)\nBootstrap, Presets,\nSchema & npm Release"]
+  S005["SPEC-005 (v0.5.1)\nInteractive Wizard,\nPer-CLI Roles & roles CLI"]
 
   S001 --> S002
   S001 --> S003
   S002 --> S003
   S003 --> S004
+  S004 --> S005
 ```
 
 - **Why `SPEC-001` first**: Establishes isolated worktree directories and the standardized `verification` metadata envelope that both report persistence (`SPEC-002`) and parallel async jobs (`SPEC-003`) depend on.
 - **Why `SPEC-002` before `SPEC-003`**: Async jobs (`SPEC-003`) persist their completed output directly via the deterministic `.agent-wrangler/reports/<id>.md` pipeline defined in `SPEC-002`.
-- **Why `SPEC-004` last**: Finalizes `agent-wrangler init --project` (scaffolding `.agent-wrangler/` + `WRANGLER.md`), locks `config.schema.json` across all new fields, and automates GitHub Release + npm publishing for `v0.5.0`.
+- **Why `SPEC-004` before `SPEC-005`**: Finalizes `agent-wrangler init --project` (scaffolding `.agent-wrangler/` + `WRANGLER.md`), locks `config.schema.json` across all `v0.5.0` fields, and automates GitHub Release + npm publishing for `v0.5.0`.
+- **Why `SPEC-005` builds on `SPEC-004`**: Layers a zero-dependency interactive setup wizard (`init`, first-time `setup <host>`, `configure`), per-CLI role configuration, scriptable `roles` subcommands, and conversational `SKILL.md` guidance cleanly on top of the finalized `v0.5.0` config schema and multi-host integrations.
 
 ---
 

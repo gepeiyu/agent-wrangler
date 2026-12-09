@@ -854,18 +854,49 @@ export async function loadConfig(explicitPath?: string): Promise<{
   }
 }
 
+export interface SaveConfigOptions {
+  /** When true and configPath already exists, atomically copy the existing file to `${configPath}.bak` before replacing it. */
+  backup?: boolean
+}
+
 export async function saveConfig(
   raw: RawWranglerConfig,
   explicitPath?: string,
+  options: SaveConfigOptions = {},
 ): Promise<{
   configPath: string
   config: WranglerConfig
   warnings: string[]
+  backupPath?: string
 }> {
   const { config, warnings } = await validateConfig(raw)
   const configPath = await resolveConfigPath(explicitPath)
   const dir = path.dirname(configPath)
   await mkdir(dir, { recursive: true })
+
+  let backupPath: string | undefined
+  if (options.backup) {
+    let existingBytes: Buffer | undefined
+    try {
+      existingBytes = await readFile(configPath)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err
+      }
+    }
+    if (existingBytes !== undefined) {
+      const targetBackupPath = `${configPath}.bak`
+      const tmpBackupPath = path.join(dir, `.config.bak.${randomBytes(6).toString('hex')}.tmp`)
+      try {
+        await writeFile(tmpBackupPath, existingBytes)
+        await atomicRenameWithRetry(tmpBackupPath, targetBackupPath)
+        backupPath = targetBackupPath
+      } catch (err) {
+        await rm(tmpBackupPath, { force: true }).catch(() => undefined)
+        throw err
+      }
+    }
+  }
 
   const payload = JSON.stringify(raw, null, 2) + '\n'
   const tmpPath = path.join(dir, `.config.${randomBytes(6).toString('hex')}.tmp`)
@@ -877,5 +908,5 @@ export async function saveConfig(
     throw err
   }
 
-  return { configPath, config, warnings }
+  return { configPath, config, warnings, ...(backupPath ? { backupPath } : {}) }
 }

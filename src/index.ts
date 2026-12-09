@@ -22,8 +22,34 @@ export {
   resolveConfigPath,
   saveConfig,
   validateConfig,
+  type SaveConfigOptions,
   type ValidateConfigOptions,
 } from './config.js'
+
+export {
+  addRoleToConfig,
+  assertSlotCompatible,
+  composeRoleDescription,
+  editRoleInConfig,
+  findCompatibleSlots,
+  findSlotOwner,
+  removeRoleFromConfig,
+  type RoleDescriptionParts,
+  type RoleEditPatch,
+  type SlotOwner,
+} from './roles.js'
+
+export {
+  WizardCancelledError,
+  createReadlineWizardIO,
+  runConfigWizard,
+  shouldRunInteractiveWizard,
+  type RunConfigWizardOptions,
+  type RunConfigWizardResult,
+  type ShouldRunWizardParams,
+  type WizardCommand,
+  type WizardIO,
+} from './wizard.js'
 
 export { executeWrangle, type ExecuteWrangleOptions, type WrangleArgs } from './wrangler.js'
 

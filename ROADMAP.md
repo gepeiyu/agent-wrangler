@@ -129,6 +129,16 @@ Consolidate all `v0.4.x` milestones into a polished, cross-platform verified mil
 - [x] Update bilingual documentation (`README.md` / `README.zh-CN.md`) and `CHANGELOG.md`
 - [ ] Publish official `v0.5.0` milestone release on GitHub Releases and npm (ready for `v0.5.0` tag push)
 
+### `v0.5.1` — Interactive Onboarding Wizard, Per-CLI Role Configuration & `roles` CLI
+
+Add a zero-dependency interactive setup wizard and scriptable role management without expanding the 6-tool MCP surface or runtime dependencies (`SPEC-005`).
+
+- [x] Add `shouldRunInteractiveWizard` and `--yes` / `-y`, `--non-interactive`, `--interactive` / `-i`, `--reconfigure` flags so non-TTY/CI flows stay automatic while TTY `init`, first-time `setup <host>`, and `configure` guide users interactively (`REQ-CFG-01`)
+- [x] Implement zero-dependency `src/wizard.ts` (`node:readline/promises` behind injectable `WizardIO`) for workspace allowlist validation, CLI detection/selection (preserving custom tools), per-CLI write policy & role/slot assignment, optional advanced defaults, live `preview`, and optional `check` probe (`REQ-CFG-02`, `REQ-CFG-03`, `REQ-CFG-04`)
+- [x] Add atomic `${configPath}.bak` backup option to `saveConfig` and preserve existing `config.json` on `setup <host>` unless `--reconfigure` is passed (`REQ-CFG-04`)
+- [x] Add pure role helpers (`src/roles.ts`) and scriptable `agent-wrangler roles <list|add|edit|remove>` subcommands with `--json`, 4-part description flags, slot conflict checks, and last-role guard (`REQ-CFG-05`)
+- [x] Add conversational role-configuration protocol to `skills/agent-wrangler/SKILL.md` and sync bilingual docs & `CHANGELOG.md` (`REQ-CFG-06`)
+
 ---
 
 ## Contributing & Changelog

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Interactive Onboarding Wizard, Per-CLI Role Configuration & `roles` CLI (`SPEC-005`)**:
+  - Added zero-dependency interactive setup wizard (`src/wizard.ts`, backed by `node:readline/promises` behind an injectable `WizardIO` interface) for `agent-wrangler init`, first-time `agent-wrangler setup <host>`, `agent-wrangler setup <host> --reconfigure`, and standalone `agent-wrangler configure`, preserving `INV-07` (`@modelcontextprotocol/sdk` only) and `INV-06` (6 MCP tools) (`REQ-CFG-01` ~ `REQ-CFG-04`).
+  - Added `shouldRunInteractiveWizard` and `--yes` (`-y`), `--non-interactive`, `--interactive` (`-i`), and `--reconfigure` flags so non-TTY shells, CI pipelines, `--yes`, `--print-only`, `init --project`, and explicit `--presets` (without `--interactive`) stay strictly non-interactive, while `setup <host>` preserves existing `config.json` unless `--reconfigure` is passed (`REQ-CFG-01`, `REQ-CFG-04`).
+  - Added atomic `.bak` backup option (`saveConfig(raw, explicitPath, { backup: true })`) in `src/config.ts`, copying previous file bytes atomically to `${configPath}.bak` before replacing `config.json` (`REQ-CFG-04`).
+  - Added pure role-management helpers (`src/roles.ts`: `composeRoleDescription`, `findCompatibleSlots`, `findSlotOwner`, `addRoleToConfig`, `editRoleInConfig`, `removeRoleFromConfig`) and full scriptable CLI subcommands `agent-wrangler roles <list|add|edit|remove>` with `--json`, 4-part structured description flags (`--use-for`, `--avoid`, `--precondition`, `--output`), slot conflict guards, and last-role removal protection (`REQ-CFG-05`).
+  - Added `## Guided Role Configuration (Conversational Setup)` to `skills/agent-wrangler/SKILL.md` and synced `README.md` / `README.zh-CN.md` (`REQ-CFG-06`).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
