@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   atomicRenameWithRetry,
@@ -7,8 +7,10 @@ import {
   type ResolvedStateDir,
 } from './session-store.js'
 import type { Access, VerificationSummary } from './types.js'
+import { resolveWorkdir } from './workdir.js'
 
 export const REPORTS_DIR_NAME = 'reports'
+export const DEFAULT_REPORT_RETENTION_HOURS = 168
 
 const MAX_ROLE_SEGMENT_LENGTH = 64
 
@@ -28,8 +30,13 @@ export interface WorkerReportInput {
   truncated: boolean
   durationMs: number
   workdir: string
+  exitCode?: number | null
   verification?: VerificationSummary
   workerOutput: string
+  taskId?: string
+  step?: number
+  parentSteps?: number[]
+  jobId?: string
 }
 
 export interface PersistWorkerReportParams {
@@ -46,9 +53,33 @@ export interface PersistWorkerReportParams {
   resumeFallback: boolean
   truncated: boolean
   durationMs: number
+  exitCode?: number | null
   verification?: VerificationSummary
   workerOutput: string
   now?: Date
+  taskId?: string
+  step?: number
+  parentSteps?: number[]
+  jobId?: string
+  targetFilePath?: string
+}
+
+export interface FailureDiagnosticInput {
+  errorMessage: string
+  exitCode?: number | null
+  stderrExcerpt?: string
+  stdoutExcerpt?: string
+}
+
+export interface PruneReportsOptions {
+  olderThanHours?: number
+  all?: boolean
+  nowMs?: number
+}
+
+export interface PruneReportsResult {
+  pruned: string[]
+  kept: number
 }
 
 export interface PersistedWorkerReport {
@@ -100,6 +131,20 @@ export function formatReportMarkdown(input: WorkerReportInput): string {
   const frontmatterLines: string[] = [
     '---',
     `id: ${JSON.stringify(input.id)}`,
+  ]
+  if (input.taskId !== undefined) {
+    frontmatterLines.push(`taskId: ${JSON.stringify(input.taskId)}`)
+  }
+  if (input.step !== undefined) {
+    frontmatterLines.push(`step: ${input.step}`)
+  }
+  if (input.parentSteps !== undefined) {
+    frontmatterLines.push(`parentSteps: [${input.parentSteps.join(', ')}]`)
+  }
+  if (input.jobId !== undefined) {
+    frontmatterLines.push(`jobId: ${JSON.stringify(input.jobId)}`)
+  }
+  frontmatterLines.push(
     `timestamp: ${JSON.stringify(input.timestamp)}`,
     `status: ${JSON.stringify(input.status)}`,
     `role: ${JSON.stringify(input.role)}`,
@@ -110,10 +155,13 @@ export function formatReportMarkdown(input: WorkerReportInput): string {
     `reusedSession: ${input.reusedSession}`,
     `resumeFallback: ${input.resumeFallback}`,
     `truncated: ${input.truncated}`,
-    `durationMs: ${input.durationMs}`,
-    `workdir: ${JSON.stringify(input.workdir)}`,
-    `isolation: ${JSON.stringify(isolation)}`,
-  ]
+  )
+  frontmatterLines.push(`durationMs: ${input.durationMs}`)
+  if (input.exitCode !== undefined && input.exitCode !== null) {
+    frontmatterLines.push(`exitCode: ${input.exitCode}`)
+  }
+  frontmatterLines.push(`workdir: ${JSON.stringify(input.workdir)}`)
+  frontmatterLines.push(`isolation: ${JSON.stringify(isolation)}`)
 
   if (ver?.worktreeName !== undefined) {
     frontmatterLines.push(`worktreeName: ${JSON.stringify(ver.worktreeName)}`)
@@ -133,10 +181,15 @@ export function formatReportMarkdown(input: WorkerReportInput): string {
     ? ver.diffStat.trimEnd()
     : '(no git changes)'
 
+  const heading =
+    input.taskId && input.step !== undefined
+      ? `# Task Step #${input.step}: ${input.role} (${input.tool})`
+      : `# Worker Report: ${input.role} (${input.tool})`
+
   const sections = [
     frontmatterLines.join('\n'),
     '',
-    `# Worker Report: ${input.role} (${input.tool})`,
+    heading,
     '',
     '## Verification Summary',
     '',
@@ -163,11 +216,13 @@ export async function persistWorkerReport(
   const now = params.now ?? new Date()
   const stateDir =
     params.resolvedStateDir ?? (await resolveStateDir(params.workdir, params.allowedRoots))
-  const reportsDir = path.join(stateDir.dirPath, REPORTS_DIR_NAME)
-  await mkdir(reportsDir, { recursive: true })
-
   const id = buildReportId(params.role, now)
-  const reportPath = path.join(reportsDir, `${id}.md`)
+  const reportPath = params.targetFilePath
+    ? path.resolve(params.targetFilePath)
+    : path.join(stateDir.dirPath, REPORTS_DIR_NAME, `${id}.md`)
+  const targetDir = path.dirname(reportPath)
+  await mkdir(targetDir, { recursive: true })
+
   const markdown = formatReportMarkdown({
     id,
     timestamp: now.toISOString(),
@@ -182,11 +237,16 @@ export async function persistWorkerReport(
     truncated: params.truncated,
     durationMs: params.durationMs,
     workdir: params.workdir,
+    ...(params.exitCode !== undefined ? { exitCode: params.exitCode } : {}),
     verification: params.verification,
     workerOutput: params.workerOutput,
+    ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
+    ...(params.step !== undefined ? { step: params.step } : {}),
+    ...(params.parentSteps !== undefined ? { parentSteps: params.parentSteps } : {}),
+    ...(params.jobId !== undefined ? { jobId: params.jobId } : {}),
   })
 
-  const tmpPath = path.join(reportsDir, `.report.${id}.${randomBytes(4).toString('hex')}.tmp`)
+  const tmpPath = path.join(targetDir, `.report.${id}.${randomBytes(4).toString('hex')}.tmp`)
   try {
     await writeFile(tmpPath, markdown, 'utf8')
     await atomicRenameWithRetry(tmpPath, reportPath)
@@ -238,4 +298,89 @@ export function buildBoundedSummary(
     text: `${head}${marker}${tail}`,
     truncated: true,
   }
+}
+
+/**
+ * Render a structured diagnostic body for failed, timed-out, or cancelled runs (REQ-HRD-03).
+ * Never accepts or writes the raw user prompt.
+ */
+export function formatFailureDiagnosticOutput(input: FailureDiagnosticInput): string {
+  const sections: string[] = [`Error: ${input.errorMessage}`]
+  if (input.exitCode !== undefined && input.exitCode !== null) {
+    sections.push(`Exit code: ${input.exitCode}`)
+  }
+  if (input.stderrExcerpt && input.stderrExcerpt.trim().length > 0) {
+    sections.push('', '### Diagnostic stderr', '', '```text', input.stderrExcerpt.trimEnd(), '```')
+  }
+  if (input.stdoutExcerpt && input.stdoutExcerpt.trim().length > 0) {
+    sections.push('', '### Diagnostic stdout', '', '```text', input.stdoutExcerpt.trimEnd(), '```')
+  }
+  return sections.join('\n')
+}
+
+/**
+ * Prune `.md` report files under `<stateDir>/reports/` older than `olderThanHours`
+ * (default `DEFAULT_REPORT_RETENTION_HOURS`), or all `.md` report files when `all: true` (REQ-HRD-07).
+ * Strictly validates `workdir` against `allowedRoots` (INV-02) and never removes non-report files.
+ */
+export async function pruneReports(
+  workdir: string,
+  allowedRoots: readonly string[],
+  options: PruneReportsOptions = {},
+): Promise<PruneReportsResult> {
+  const canonicalWorkdir = await resolveWorkdir(workdir, allowedRoots)
+  const stateDir = await resolveStateDir(canonicalWorkdir, allowedRoots)
+  const reportsDir = path.join(stateDir.dirPath, REPORTS_DIR_NAME)
+
+  let entries
+  try {
+    entries = await readdir(reportsDir, { withFileTypes: true })
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { pruned: [], kept: 0 }
+    }
+    throw err
+  }
+
+  const nowMs = options.nowMs ?? Date.now()
+  const olderThanHours = options.olderThanHours ?? DEFAULT_REPORT_RETENTION_HOURS
+  const thresholdMs = Math.max(0, olderThanHours) * 3_600_000
+
+  const pruned: string[] = []
+  let kept = 0
+
+  for (const entry of entries) {
+    // Only operate on direct regular `.md` files inside `<stateDir>/reports/` (skip symlinks/dirs/temp/non-md).
+    if (!entry.isFile() || entry.isSymbolicLink()) continue
+    if (entry.name.startsWith('.') || !entry.name.toLowerCase().endsWith('.md')) continue
+
+    const filePath = path.join(reportsDir, entry.name)
+    let shouldPrune = false
+    if (options.all) {
+      shouldPrune = true
+    } else {
+      try {
+        const info = await stat(filePath)
+        if (nowMs - info.mtimeMs >= thresholdMs) {
+          shouldPrune = true
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          continue
+        }
+        throw err
+      }
+    }
+
+    if (!shouldPrune) {
+      kept++
+      continue
+    }
+
+    await rm(filePath, { force: true }).catch(() => undefined)
+    pruned.push(entry.name)
+  }
+
+  pruned.sort()
+  return { pruned, kept }
 }

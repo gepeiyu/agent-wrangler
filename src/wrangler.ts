@@ -1,17 +1,27 @@
 import { access } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  IsolationMode,
-  VerificationSummary,
-  WranglerConfig,
-  WrangleOutput,
+import {
+  ToolRunError,
+  type HandoffMode,
+  type IsolationMode,
+  type VerificationSummary,
+  type WranglerConfig,
+  type WrangleOutput,
 } from './types.js'
+import { withWorkdirSyncLease } from './file-lock.js'
+import { prepareTaskHandoff, prependTaskHandoff } from './handoff.js'
+import { listJobRecordsAtStateDir } from './job-store.js'
 import {
   discoverWranglerMd,
   prependWranglerMd,
   type DiscoveredWranglerMd,
 } from './protocol.js'
-import { buildBoundedSummary, persistWorkerReport } from './reports.js'
+import {
+  buildBoundedSummary,
+  formatFailureDiagnosticOutput,
+  persistWorkerReport,
+  type ReportStatus,
+} from './reports.js'
 import { runTool } from './run-tool.js'
 import {
   SESSIONS_FILE_NAME,
@@ -21,10 +31,14 @@ import {
   readSlot,
   resolveStateDir,
   withSlotLock,
-  withWorkdirSemaphore,
   withWorktreeLock,
   type ResolvedStateDir,
 } from './session-store.js'
+import {
+  commitTaskStep,
+  ensureTaskForExecution,
+  type TaskWorkspacePaths,
+} from './task-store.js'
 import { truncate } from './utils.js'
 import { resolveWorkdir } from './workdir.js'
 import {
@@ -51,12 +65,18 @@ export interface WrangleArgs {
   worktreeName?: string
   baseRef?: string
   keepWorktree?: boolean
+  taskId?: string
+  taskTitle?: string
+  fromSteps?: number[]
+  contextFiles?: string[]
+  handoffMode?: HandoffMode
 }
 
 export interface ExecuteWrangleOptions {
   onSpawn?: (pid: number) => void
   onSlotLockAcquired?: () => Promise<void> | void
   skipWorkdirSemaphore?: boolean
+  jobId?: string
 }
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -93,6 +113,23 @@ export async function executeWrangle(
     throw new Error(
       `Invalid isolation "${String(args.isolation)}": must be "none" or "worktree".`,
     )
+  }
+
+  if (
+    args.handoffMode !== undefined &&
+    args.handoffMode !== 'excerpt' &&
+    args.handoffMode !== 'pointer' &&
+    args.handoffMode !== 'none'
+  ) {
+    throw new Error(
+      `Invalid handoffMode "${String(args.handoffMode)}": must be "excerpt", "pointer", or "none".`,
+    )
+  }
+  if (args.fromSteps && args.fromSteps.length > 0 && !args.taskId) {
+    throw new Error('Parameter fromSteps is only valid when taskId is provided.')
+  }
+  if (args.taskTitle && !args.taskId) {
+    throw new Error('Parameter taskTitle is only valid when taskId is provided.')
   }
 
   const effectiveIsolation: IsolationMode =
@@ -200,23 +237,84 @@ export async function executeWrangle(
         return cachedWranglerMd
       }
 
+      // Resolve task workspace (when taskId is supplied) without holding task lock across execution (REQ-TSK-05/06).
+      let activeTask: Awaited<ReturnType<typeof ensureTaskForExecution>>['task'] | undefined
+      let activeTaskPaths: TaskWorkspacePaths | undefined
+      if (args.taskId) {
+        const ensured = await ensureTaskForExecution({
+          workdir,
+          allowedRoots,
+          resolvedStateDir,
+          taskId: args.taskId,
+          taskTitle: args.taskTitle,
+          signal,
+        })
+        activeTask = ensured.task
+        activeTaskPaths = ensured.paths
+      }
+
+      const effectiveHandoffMode: HandoffMode =
+        args.handoffMode ?? config.defaults.defaultHandoffMode ?? 'excerpt'
+      let resolvedParentSteps: number[] = []
+      let handoffInjected = false
+      let handoffDegradedToPointer = false
+      const handoffNotices: string[] = []
+
       const preparePrompt = async (
         freshSession: boolean,
       ): Promise<{ prompt: string; injected: boolean }> => {
-        if (!freshSession || !config.defaults.injectWranglerMd) {
-          return { prompt: args.prompt, injected: false }
+        let basePrompt = args.prompt
+        let injectedWrangler = false
+        if (freshSession && config.defaults.injectWranglerMd) {
+          const doc = await loadWranglerMd()
+          if (doc) {
+            const preparedPrompt = prependWranglerMd(
+              basePrompt,
+              doc,
+              workdir,
+              config.defaults.maxWranglerMdChars,
+            )
+            basePrompt = preparedPrompt.prompt
+            injectedWrangler = true
+          }
         }
-        const doc = await loadWranglerMd()
-        if (!doc) {
-          return { prompt: args.prompt, injected: false }
-        }
-        const preparedPrompt = prependWranglerMd(
-          args.prompt,
-          doc,
+
+        const preparedHandoff = await prepareTaskHandoff({
+          task: activeTask,
+          paths: activeTaskPaths,
+          explicitFromSteps: args.fromSteps,
+          contextFiles: args.contextFiles,
           workdir,
-          config.defaults.maxWranglerMdChars,
-        )
-        return { prompt: preparedPrompt.prompt, injected: true }
+          allowedRoots,
+          requestedMode: effectiveHandoffMode,
+          maxHandoffChars: config.defaults.maxHandoffChars,
+          promptVia: tool.promptVia ?? 'argv',
+          basePromptChars: basePrompt.length,
+          isResumedSession: !freshSession,
+          sessionKey,
+        })
+        resolvedParentSteps = preparedHandoff.parentSteps
+        handoffInjected = preparedHandoff.envelopeText.length > 0
+        handoffDegradedToPointer = preparedHandoff.degradedToPointer
+        handoffNotices.length = 0
+        handoffNotices.push(...preparedHandoff.notices)
+
+        if (preparedHandoff.envelopeText.length > 0) {
+          // Keep WRANGLER.md at top if injected, then task handoff, then user prompt.
+          if (injectedWrangler && basePrompt !== args.prompt) {
+            const wranglerPrefix = basePrompt.slice(0, basePrompt.length - args.prompt.length)
+            return {
+              prompt: `${wranglerPrefix}${prependTaskHandoff(args.prompt, preparedHandoff.envelopeText)}`,
+              injected: true,
+            }
+          }
+          return {
+            prompt: prependTaskHandoff(basePrompt, preparedHandoff.envelopeText),
+            injected: injectedWrangler,
+          }
+        }
+
+        return { prompt: basePrompt, injected: injectedWrangler }
       }
 
       const dispatch = (promptText: string, sessionId?: string) =>
@@ -229,16 +327,157 @@ export async function executeWrangle(
           onSpawn: options.onSpawn,
         })
 
+      const computeBestEffortVerification = async (
+        verifySignal?: AbortSignal,
+      ): Promise<{ verification: VerificationSummary; activeGitInfo: GitRepoInspection | null }> => {
+        if (effectiveIsolation === 'worktree' && prepared && repoInfo) {
+          const ver = await computeVerificationSummary({
+            isolation: 'worktree',
+            targetRoot: prepared.worktreePath,
+            worktreeName: prepared.name,
+            worktreePath: prepared.worktreePath,
+            branch: prepared.branch,
+            baseRef: prepared.baseRef,
+            baseSha: prepared.baseSha,
+            mainWorktreeDirty: repoInfo.mainWorktreeDirty,
+            signal: verifySignal,
+          })
+          return { verification: ver, activeGitInfo: repoInfo }
+        }
+        const inspected = await tryInspectGitRepo(workdir, allowedRoots, verifySignal)
+        if (inspected) {
+          const ver = await computeVerificationSummary({
+            isolation: 'none',
+            targetRoot: inspected.repoRoot,
+            signal: verifySignal,
+          })
+          return { verification: ver, activeGitInfo: inspected }
+        }
+        return {
+          verification: {
+            isGitRepo: false,
+            isolation: 'none',
+            changedFilesCount: 0,
+            untrackedFilesCount: 0,
+            diffStat: '',
+          },
+          activeGitInfo: null,
+        }
+      }
+
       const t0 = Date.now()
       const initialPrompt = await preparePrompt(!canResume)
       let wranglerMdInjected = initialPrompt.injected
-      let run = await dispatch(initialPrompt.prompt, canResume ? slot!.sessionId : undefined)
       let resumeFallback = false
-      if (canResume && run.resumeFailed) {
-        resumeFallback = true
-        const fallbackPrompt = await preparePrompt(true)
-        wranglerMdInjected = fallbackPrompt.injected
-        run = await dispatch(fallbackPrompt.prompt, undefined)
+      let run
+      try {
+        run = await dispatch(initialPrompt.prompt, canResume ? slot!.sessionId : undefined)
+        if (canResume && run.resumeFailed) {
+          resumeFallback = true
+          const fallbackPrompt = await preparePrompt(true)
+          wranglerMdInjected = fallbackPrompt.injected
+          run = await dispatch(fallbackPrompt.prompt, undefined)
+        }
+      } catch (err) {
+        if (err instanceof ToolRunError) {
+          const durationMs = Date.now() - t0
+          const reportStatus: ReportStatus =
+            err.kind === 'timeout'
+              ? 'timed_out'
+              : err.kind === 'aborted'
+                ? 'cancelled'
+                : 'failed'
+          let partialVerification: VerificationSummary | undefined
+          try {
+            const res = await computeBestEffortVerification(undefined)
+            partialVerification = res.verification
+          } catch {
+            // Best-effort only; never mask the original ToolRunError.
+          }
+          try {
+            const failureBody = formatFailureDiagnosticOutput({
+              errorMessage: err.message,
+              exitCode: err.exitCode,
+              stderrExcerpt: err.stderrExcerpt,
+              stdoutExcerpt: err.stdoutExcerpt,
+            })
+            let diagnosticReportPath: string
+            if (activeTask) {
+              const committed = await commitTaskStep({
+                workdir,
+                allowedRoots,
+                resolvedStateDir,
+                taskId: activeTask.taskId,
+                parentSteps: resolvedParentSteps,
+                status: reportStatus,
+                role: role.name,
+                tool: role.tool,
+                access: role.access,
+                sessionSlot: role.sessionSlot,
+                sessionKey,
+                sessionId: canResume && !resumeFallback ? (slot?.sessionId ?? '') : '',
+                reusedSession: canResume && !resumeFallback,
+                resumeFallback,
+                truncated: false,
+                durationMs,
+                exitCode: err.exitCode,
+                verification: partialVerification,
+                workerOutput: failureBody,
+                jobId: options.jobId,
+                error: err.message,
+              })
+              diagnosticReportPath = committed.reportPath
+            } else {
+              const persisted = await persistWorkerReport({
+                workdir,
+                allowedRoots,
+                resolvedStateDir,
+                status: reportStatus,
+                role: role.name,
+                tool: role.tool,
+                access: role.access,
+                sessionSlot: role.sessionSlot,
+                sessionId: canResume && !resumeFallback ? (slot?.sessionId ?? '') : '',
+                reusedSession: canResume && !resumeFallback,
+                resumeFallback,
+                truncated: false,
+                durationMs,
+                exitCode: err.exitCode,
+                verification: partialVerification,
+                workerOutput: failureBody,
+              })
+              diagnosticReportPath = persisted.reportPath
+            }
+            throw new ToolRunError(
+              err.kind,
+              `${err.message} (diagnostic report: ${diagnosticReportPath})`,
+              {
+                cause: err,
+                exitCode: err.exitCode,
+                stdoutExcerpt: err.stdoutExcerpt,
+                stderrExcerpt: err.stderrExcerpt,
+                reportPath: diagnosticReportPath,
+              },
+            )
+          } catch (reportErr) {
+            if (reportErr instanceof ToolRunError && reportErr.reportPath) {
+              throw reportErr
+            }
+            const warnDetail =
+              reportErr instanceof Error ? reportErr.message : String(reportErr)
+            throw new ToolRunError(
+              err.kind,
+              `${err.message} [warning: failed to persist diagnostic report: ${warnDetail}]`,
+              {
+                cause: err,
+                exitCode: err.exitCode,
+                stdoutExcerpt: err.stdoutExcerpt,
+                stderrExcerpt: err.stderrExcerpt,
+              },
+            )
+          }
+        }
+        throw err
       }
 
       const reused = canResume && !resumeFallback
@@ -264,38 +503,7 @@ export async function executeWrangle(
       )
 
       // Compute VerificationSummary (REQ-WT-05)
-      let verification: VerificationSummary
-      let activeGitInfo: GitRepoInspection | null = repoInfo
-      if (effectiveIsolation === 'worktree' && prepared && repoInfo) {
-        verification = await computeVerificationSummary({
-          isolation: 'worktree',
-          targetRoot: prepared.worktreePath,
-          worktreeName: prepared.name,
-          worktreePath: prepared.worktreePath,
-          branch: prepared.branch,
-          baseRef: prepared.baseRef,
-          baseSha: prepared.baseSha,
-          mainWorktreeDirty: repoInfo.mainWorktreeDirty,
-          signal,
-        })
-      } else {
-        activeGitInfo = await tryInspectGitRepo(workdir, allowedRoots, signal)
-        if (activeGitInfo) {
-          verification = await computeVerificationSummary({
-            isolation: 'none',
-            targetRoot: activeGitInfo.repoRoot,
-            signal,
-          })
-        } else {
-          verification = {
-            isGitRepo: false,
-            isolation: 'none',
-            changedFilesCount: 0,
-            untrackedFilesCount: 0,
-            diffStat: '',
-          }
-        }
-      }
+      const { verification, activeGitInfo } = await computeBestEffortVerification(signal)
 
       // Non-destructive retention & auto-cleanup when keepWorktree === false (REQ-WT-04)
       let keepWorktreeWarning: string | undefined
@@ -323,31 +531,59 @@ export async function executeWrangle(
       )
       const willTruncate = run.truncated || run.text.length > effectiveSummaryLimit
 
-      // Always persist full un-truncated worker report before building bounded summary (REQ-MD-04 & REQ-MD-05)
+      // Always persist full un-truncated worker report (or task step) before building bounded summary (REQ-MD-04 & REQ-TSK-03)
       let reportPath: string | undefined
+      let committedTaskStep: number | undefined
       let reportWarning: string | undefined
       let summaryText: string
       let finalTruncated: boolean
 
       try {
-        const persisted = await persistWorkerReport({
-          workdir,
-          allowedRoots,
-          resolvedStateDir,
-          status: 'succeeded',
-          role: role.name,
-          tool: role.tool,
-          access: role.access,
-          sessionSlot: role.sessionSlot,
-          sessionId,
-          reusedSession: reused,
-          resumeFallback,
-          truncated: willTruncate,
-          durationMs,
-          verification,
-          workerOutput: run.text,
-        })
-        reportPath = persisted.reportPath
+        if (activeTask) {
+          const committed = await commitTaskStep({
+            workdir,
+            allowedRoots,
+            resolvedStateDir,
+            taskId: activeTask.taskId,
+            parentSteps: resolvedParentSteps,
+            status: 'succeeded',
+            role: role.name,
+            tool: role.tool,
+            access: role.access,
+            sessionSlot: role.sessionSlot,
+            sessionKey,
+            sessionId,
+            reusedSession: reused,
+            resumeFallback,
+            truncated: willTruncate,
+            durationMs,
+            verification,
+            workerOutput: run.text,
+            jobId: options.jobId,
+            signal,
+          })
+          reportPath = committed.reportPath
+          committedTaskStep = committed.stepRecord.step
+        } else {
+          const persisted = await persistWorkerReport({
+            workdir,
+            allowedRoots,
+            resolvedStateDir,
+            status: 'succeeded',
+            role: role.name,
+            tool: role.tool,
+            access: role.access,
+            sessionSlot: role.sessionSlot,
+            sessionId,
+            reusedSession: reused,
+            resumeFallback,
+            truncated: willTruncate,
+            durationMs,
+            verification,
+            workerOutput: run.text,
+          })
+          reportPath = persisted.reportPath
+        }
         const bounded = buildBoundedSummary(run.text, effectiveSummaryLimit, reportPath)
         summaryText = bounded.text
         finalTruncated = run.truncated || bounded.truncated
@@ -358,8 +594,8 @@ export async function executeWrangle(
         finalTruncated = run.truncated || fallbackTrunc.truncated
       }
 
-      // Assemble notices (REQ-WT-01, REQ-WT-04, REQ-MD-01, REQ-MD-04)
-      const notices: string[] = [...protocolWarnings]
+      // Assemble notices (REQ-WT-01, REQ-WT-04, REQ-MD-01, REQ-MD-04, REQ-TSK-05)
+      const notices: string[] = [...protocolWarnings, ...handoffNotices]
       if (effectiveIsolation === 'worktree' && prepared?.created && repoInfo?.mainWorktreeDirty) {
         notices.push(
           `[notice] Main working tree has uncommitted changes; worktree "${prepared.name}" branched from "${prepared.baseRef}" and does NOT contain uncommitted edits from the main working tree.`,
@@ -410,6 +646,11 @@ export async function executeWrangle(
         verification,
         ...(reportPath ? { reportPath } : {}),
         wranglerMdInjected,
+        ...(activeTask ? { taskId: activeTask.taskId } : {}),
+        ...(committedTaskStep !== undefined ? { taskStep: committedTaskStep } : {}),
+        ...(activeTask ? { parentSteps: resolvedParentSteps } : {}),
+        ...(handoffInjected ? { handoffInjected: true } : {}),
+        ...(handoffDegradedToPointer ? { handoffDegradedToPointer: true } : {}),
       }
     })
 
@@ -423,5 +664,21 @@ export async function executeWrangle(
   if (options.skipWorkdirSemaphore) {
     return runUnderLocks()
   }
-  return withWorkdirSemaphore(stateRoot, config.defaults.maxConcurrentPerWorkdir, signal, runUnderLocks)
+  return withWorkdirSyncLease(
+    resolvedStateDir.dirPath,
+    config.defaults.maxConcurrentPerWorkdir,
+    {
+      role: role.name,
+      signal,
+      getExternalActiveCount: async () => {
+        const activeJobs = await listJobRecordsAtStateDir(resolvedStateDir.dirPath, {
+          statusFilter: 'active',
+          reconcile: true,
+          signal,
+        })
+        return activeJobs.length
+      },
+    },
+    runUnderLocks,
+  )
 }

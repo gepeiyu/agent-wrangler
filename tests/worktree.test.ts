@@ -1059,4 +1059,53 @@ describe('SPEC-001 Real-Git Integration Tests (REQ-WT-01 .. REQ-WT-06 & Scenario
     expect(cleaned.removedWorktree).toBe(true)
     expect(cleaned.deletedBranch).toBe(true)
   }, 30_000)
+
+  it('SPEC-006 Scenario HRD-B (REQ-HRD-02): preserves Unicode/CJK filenames with spaces verbatim in diffStat, statusLines, patch, and readonlyViolations', async () => {
+    const unicodeRepo = await initTestGitRepo(path.join(tmpRoot, 'unicode-paths-repo'), {
+      ignoreStateDir: true,
+    })
+
+    // 1. Tracked + modified Chinese file and untracked nested Chinese file with spaces
+    const trackedCn = '测试报告.md'
+    const nestedCn = '文档/测试 报告.md'
+    await writeFile(path.join(unicodeRepo, trackedCn), 'line 1\n', 'utf8')
+    await gitOk(['add', trackedCn], unicodeRepo)
+    await gitOk(['commit', '-q', '-m', 'add unicode file'], unicodeRepo)
+
+    const cfg = await buildConfig([tmpRoot], {
+      writeFile: nestedCn,
+      readonlyForceWrite: nestedCn,
+    })
+
+    // Readonly role forces write of nested Unicode file with spaces -> readonlyViolations shows literal UTF-8
+    const roRes = await executeWrangle(cfg, {
+      role: 'review',
+      workdir: unicodeRepo,
+      prompt: 'Readonly unicode test',
+    })
+    expect(roRes.output).toContain('[warning] Readonly role')
+    expect(roRes.output).toContain(nestedCn)
+    expect(roRes.output).not.toMatch(/\\[0-7]{3}/)
+    // Clean up forced file from main working tree before worktree test
+    await rm(path.join(unicodeRepo, '文档'), { recursive: true, force: true })
+
+    // Isolated worktree run creates nested Unicode file + modifies tracked Chinese file
+    const wtRes = await executeWrangle(cfg, {
+      role: 'execution',
+      workdir: unicodeRepo,
+      prompt: 'Worktree unicode test',
+      isolation: 'worktree',
+      worktreeName: 'unicode-wt',
+    })
+    await writeFile(path.join(wtRes.verification!.worktreePath!, trackedCn), 'line 1\nline 2\n', 'utf8')
+
+    const diff = await diffWorktree(unicodeRepo, [tmpRoot], 'unicode-wt')
+    expect(diff.statusLines.some((l) => l.includes(trackedCn))).toBe(true)
+    expect(diff.statusLines.some((l) => l.includes(nestedCn))).toBe(true)
+    expect(diff.diffStat).toContain(trackedCn)
+    expect(diff.patch).toContain(trackedCn)
+    expect(diff.statusLines.join('\n')).not.toMatch(/\\[0-7]{3}/)
+    expect(diff.diffStat).not.toMatch(/\\[0-7]{3}/)
+    expect(diff.patch).not.toMatch(/\\[0-7]{3}/)
+  }, 20_000)
 })

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -746,4 +746,196 @@ describe('SPEC-003 Daemonless Async Jobs (REQ-JOB-02 .. REQ-JOB-06 & Scenarios J
     expect(failed?.error).toContain('Failed to initialize job runner')
     await expect(access(getJobPromptPath(stateDir, jobId))).rejects.toThrow()
   })
+
+  it('SPEC-006 Scenario HRD-C & REQ-HRD-07: persists diagnostic reports on async fail/cancel and supports jobs prune --include-reports', async () => {
+    const repo = path.join(tmpRoot, 'hrd-c-async-repo')
+    await initGitRepo(repo)
+    const cfgPath = path.join(tmpRoot, 'hrd-c-async-fail.json')
+    const rawFail: RawWranglerConfig = {
+      tools: [
+        {
+          name: 'fail-mock',
+          description: 'Mock CLI that exits 2',
+          command: process.execPath,
+          promptVia: 'stdin',
+          createTemplate: [mockCliPath, '--mode', 'stdout', '--stdin', '--fail-exit', '2', '{{accessArgs}}'],
+          resumeTemplate: [
+            mockCliPath,
+            '--mode',
+            'stdout',
+            '--stdin',
+            '--fail-exit',
+            '2',
+            '{{accessArgs}}',
+            '--resume',
+            '{{sessionId}}',
+          ],
+          accessArgs: { readonly: ['--access', 'readonly'], write: ['--access', 'write'] },
+          result: { from: 'stdout' },
+          sessionIdRegex: 'session=([A-Za-z0-9-]+)',
+        },
+        {
+          name: 'slow-mock',
+          description: 'Slow mock CLI for cancellation',
+          command: process.execPath,
+          promptVia: 'stdin',
+          createTemplate: [mockCliPath, '--mode', 'stdout', '--stdin', '--sleep-ms', '10000', '{{accessArgs}}'],
+          resumeTemplate: [
+            mockCliPath,
+            '--mode',
+            'stdout',
+            '--stdin',
+            '--sleep-ms',
+            '10000',
+            '{{accessArgs}}',
+            '--resume',
+            '{{sessionId}}',
+          ],
+          accessArgs: { readonly: ['--access', 'readonly'], write: ['--access', 'write'] },
+          result: { from: 'stdout' },
+          sessionIdRegex: 'session=([A-Za-z0-9-]+)',
+        },
+      ],
+      roles: [
+        {
+          name: 'fail_role',
+          tool: 'fail-mock',
+          sessionSlot: 'fail_slot',
+          access: 'write',
+          description: 'Use for fail test. Avoid other. Precondition: none. Output: error.',
+        },
+        {
+          name: 'slow_role',
+          tool: 'slow-mock',
+          sessionSlot: 'slow_slot',
+          access: 'readonly',
+          description: 'Use for cancel test. Avoid other. Precondition: none. Output: cancel.',
+        },
+      ],
+      defaults: { resume: true, timeoutMs: 15_000, maxOutputChars: 10_000 },
+      security: { allowedRoots: [tmpRoot] },
+    }
+    await writeFile(cfgPath, JSON.stringify(rawFail, null, 2), 'utf8')
+    const { config } = await validateConfig(rawFail)
+
+    const secretAsyncPrompt = 'SECRET_ASYNC_PROMPT_DO_NOT_LEAK_777'
+    // 1. Failing async job persists diagnostic report and records reportPath on JobRecord
+    const failStart = await startJob(
+      config,
+      { role: 'fail_role', workdir: repo, prompt: secretAsyncPrompt },
+      { configPath: cfgPath, cliEntrypoint: distCliJs },
+    )
+    const failedJob = await waitForJob(repo, [tmpRoot], failStart.jobId, { timeoutMs: 12_000 })
+    expect(failedJob?.status).toBe('failed')
+    expect(failedJob?.reportPath).toBeDefined()
+    const failReportText = await readFile(failedJob!.reportPath!, 'utf8')
+    expect(failReportText).toContain('status: "failed"')
+    expect(failReportText).toContain('exitCode: 2')
+    expect(failReportText).not.toContain(secretAsyncPrompt)
+
+    // 2. Cancelled async job persists diagnostic report and records reportPath on JobRecord
+    const cancelStart = await startJob(
+      config,
+      { role: 'slow_role', workdir: repo, prompt: secretAsyncPrompt },
+      { configPath: cfgPath, cliEntrypoint: distCliJs },
+    )
+    await new Promise((r) => setTimeout(r, 400))
+    const cancelled = await cancelJob(repo, [tmpRoot], cancelStart.jobId)
+    expect(cancelled.job.status).toBe('cancelled')
+    expect(cancelled.job.reportPath).toBeDefined()
+    const cancelReportText = await readFile(cancelled.job.reportPath!, 'utf8')
+    expect(cancelReportText).toContain('status: "cancelled"')
+    expect(cancelReportText).not.toContain(secretAsyncPrompt)
+
+    // 3. pruneJobs({ allTerminal: true, includeReports: true }) removes linked reports too
+    const pruneRes = await pruneJobs(repo, [tmpRoot], {
+      allTerminal: true,
+      includeReports: true,
+    })
+    expect(pruneRes.pruned).toContain(failStart.jobId)
+    expect(pruneRes.pruned).toContain(cancelStart.jobId)
+    expect(pruneRes.prunedReports).toHaveLength(2)
+    await expect(access(failedJob!.reportPath!)).rejects.toThrow()
+    await expect(access(cancelled.job.reportPath!)).rejects.toThrow()
+  }, 25_000)
+
+  it('SPEC-006 Scenario HRD-D (REQ-HRD-04): unifies cross-process sync + async maxConcurrentPerWorkdir cap and reclaims killed sync process lease', async () => {
+    const repo = path.join(tmpRoot, 'hrd-d-concurrency-repo')
+    await initGitRepo(repo)
+    const cfgPath = path.join(tmpRoot, 'hrd-d-config.json')
+    const { config } = await writeMockConfigFile(cfgPath, [tmpRoot], {
+      sleepMs: 2_500,
+      maxConcurrentPerWorkdir: 1,
+    })
+
+    // Process A: launch synchronous `agent-wrangler run` in a separate OS child process
+    const syncChild = spawn(
+      process.execPath,
+      [
+        distCliJs,
+        'run',
+        '--role',
+        'planning',
+        '--workdir',
+        repo,
+        '--prompt',
+        'Process A sync work',
+        '--config',
+        cfgPath,
+      ],
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    )
+
+    try {
+      // Wait briefly so Process A acquires its cross-process sync lease
+      await new Promise((r) => setTimeout(r, 700))
+
+      // Process B (this test process): attempting `startJob` on a different slot MUST be rejected (1/1)
+      await expect(
+        startJob(
+          config,
+          { role: 'execution', workdir: repo, prompt: 'Process B async blocked' },
+          { configPath: cfgPath, cliEntrypoint: distCliJs },
+        ),
+      ).rejects.toThrow(/Concurrency limit reached.*\(1\/1\)/)
+
+      // Forcibly kill Process A to simulate crash -> stale sync lease MUST be auto-reclaimed
+      if (syncChild.pid) {
+        await killPidTree(syncChild.pid)
+      }
+      await new Promise<void>((resolve) => {
+        if (syncChild.exitCode !== null || syncChild.killed) {
+          resolve()
+          return
+        }
+        syncChild.once('close', () => resolve())
+      })
+      // Give OS a brief tick to finalize process termination
+      for (let i = 0; i < 20; i++) {
+        if (!syncChild.pid || !isPidAlive(syncChild.pid)) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+
+      // Now Process B's startJob MUST reclaim the dead sync lease and succeed immediately
+      const fastCfgPath = path.join(tmpRoot, 'hrd-d-fast.json')
+      const { config: fastCfg } = await writeMockConfigFile(fastCfgPath, [tmpRoot], {
+        sleepMs: 100,
+        maxConcurrentPerWorkdir: 1,
+      })
+      const started = await startJob(
+        fastCfg,
+        { role: 'execution', workdir: repo, prompt: 'Process B after reclaim' },
+        { configPath: fastCfgPath, cliEntrypoint: distCliJs },
+      )
+      const finished = await waitForJob(repo, [tmpRoot], started.jobId, { timeoutMs: 10_000 })
+      expect(finished?.status).toBe('succeeded')
+    } finally {
+      if (syncChild.pid && isPidAlive(syncChild.pid)) {
+        await killPidTree(syncChild.pid)
+      }
+    }
+  }, 25_000)
 })

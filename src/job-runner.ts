@@ -7,8 +7,10 @@ import { loadConfig } from './config.js'
 import {
   DEFAULT_METADATA_LOCK_STALE_MS,
   isPidAlive,
+  listActiveSyncLeases,
   withFileLock,
 } from './file-lock.js'
+import { resolveParentStepsForTask, resolveValidatedContextFiles } from './handoff.js'
 import {
   consumeJobPromptHandoff,
   extractShortJobId,
@@ -30,12 +32,21 @@ import {
 } from './job-store.js'
 import { killPidTree } from './process.js'
 import {
+  formatFailureDiagnosticOutput,
+  persistWorkerReport,
+  type ReportStatus,
+} from './reports.js'
+import {
   STATE_DIR_NAME,
-  getInProcessActiveCount,
   resolveStateDir,
 } from './session-store.js'
 import {
+  commitTaskStep,
+  ensureTaskForExecution,
+} from './task-store.js'
+import {
   ToolRunError,
+  type HandoffMode,
   type IsolationMode,
   type JobRecord,
   type JobStatus,
@@ -67,6 +78,11 @@ export interface StartJobArgs {
   worktreeName?: string
   baseRef?: string
   keepWorktree?: boolean
+  taskId?: string
+  taskTitle?: string
+  fromSteps?: number[]
+  contextFiles?: string[]
+  handoffMode?: HandoffMode
 }
 
 export interface StartJobOptions {
@@ -191,9 +207,29 @@ export async function startJob(
     }
   }
 
+  if (
+    args.handoffMode !== undefined &&
+    args.handoffMode !== 'excerpt' &&
+    args.handoffMode !== 'pointer' &&
+    args.handoffMode !== 'none'
+  ) {
+    throw new Error(
+      `Invalid handoffMode "${String(args.handoffMode)}": must be "excerpt", "pointer", or "none".`,
+    )
+  }
+  if (args.fromSteps && args.fromSteps.length > 0 && !args.taskId) {
+    throw new Error('Parameter fromSteps is only valid when taskId is provided.')
+  }
+  if (args.taskTitle && !args.taskId) {
+    throw new Error('Parameter taskTitle is only valid when taskId is provided.')
+  }
+
   const allowedRoots = config.security.canonicalAllowedRoots
   const canonicalWorkdir = await resolveWorkdir(args.workdir, allowedRoots)
   const resolvedConfigPath = path.resolve(options.configPath)
+
+  // Validate contextFiles eagerly before spawning detached worker (INV-02).
+  await resolveValidatedContextFiles(args.contextFiles, canonicalWorkdir, allowedRoots)
 
   let repoInfo: GitRepoInspection | null = null
   let stateRoot: string
@@ -207,6 +243,21 @@ export async function startJob(
     const stateDir = await resolveStateDir(canonicalWorkdir, allowedRoots)
     stateRoot = stateDir.stateRoot
     stateDirPath = stateDir.dirPath
+  }
+
+  // Resolve task & snapshot parentSteps at job start so parallel branches share the same upstream DAG parent (REQ-TSK-06).
+  let snapshotTaskId: string | undefined
+  let snapshotParentSteps: number[] | undefined
+  if (args.taskId) {
+    const ensured = await ensureTaskForExecution({
+      workdir: canonicalWorkdir,
+      allowedRoots,
+      taskId: args.taskId,
+      taskTitle: args.taskTitle,
+      signal: options.signal,
+    })
+    snapshotTaskId = ensured.task.taskId
+    snapshotParentSteps = resolveParentStepsForTask(ensured.task, args.fromSteps)
   }
 
   const cliEntrypoint = options.cliEntrypoint ?? resolveDefaultCliEntrypoint()
@@ -228,15 +279,19 @@ export async function startJob(
         reconcile: true,
         signal: options.signal,
       })
-      const inProcessActive = getInProcessActiveCount(stateRoot)
-      const totalActive = activeJobs.length + inProcessActive
+      const activeSyncLeases = await listActiveSyncLeases(stateDirPath)
+      const totalActive = activeJobs.length + activeSyncLeases.length
       if (totalActive >= config.defaults.maxConcurrentPerWorkdir) {
-        const activeIds = activeJobs.map((j) => `${j.jobId}(${j.status})`).join(', ')
-        const details = activeIds
-          ? ` Active jobs: ${activeIds}`
-          : ` (${inProcessActive} in-process synchronous run(s) active)`
+        const parts: string[] = []
+        if (activeJobs.length > 0) {
+          parts.push(`Active async jobs: ${activeJobs.map((j) => `${j.jobId}(${j.status})`).join(', ')}`)
+        }
+        if (activeSyncLeases.length > 0) {
+          parts.push(`Active sync runs: ${activeSyncLeases.length}`)
+        }
+        const details = parts.length > 0 ? ` ${parts.join('; ')}` : ''
         throw new Error(
-          `Concurrency limit reached for workdir "${canonicalWorkdir}" (${totalActive}/${config.defaults.maxConcurrentPerWorkdir}).${details}. Wait for an active job to finish, cancel one, or raise defaults.maxConcurrentPerWorkdir.`,
+          `Concurrency limit reached for workdir "${canonicalWorkdir}" (${totalActive}/${config.defaults.maxConcurrentPerWorkdir}).${details}. Wait for an active run to finish, cancel a job, or raise defaults.maxConcurrentPerWorkdir.`,
         )
       }
 
@@ -278,6 +333,8 @@ export async function startJob(
         ...(worktreePath ? { worktreePath } : {}),
         ...(branch ? { branch } : {}),
         ...(args.baseRef ? { baseRef: args.baseRef } : {}),
+        ...(snapshotTaskId ? { taskId: snapshotTaskId } : {}),
+        ...(snapshotParentSteps ? { parentSteps: snapshotParentSteps } : {}),
         createdAt: now.toISOString(),
         logPath,
       }
@@ -288,6 +345,10 @@ export async function startJob(
         ...(args.resume !== undefined ? { resume: args.resume } : {}),
         ...(args.resetSession !== undefined ? { resetSession: args.resetSession } : {}),
         ...(args.keepWorktree !== undefined ? { keepWorktree: args.keepWorktree } : {}),
+        ...(snapshotTaskId ? { taskId: snapshotTaskId } : {}),
+        ...(snapshotParentSteps && snapshotParentSteps.length > 0 ? { fromSteps: snapshotParentSteps } : {}),
+        ...(args.contextFiles && args.contextFiles.length > 0 ? { contextFiles: args.contextFiles } : {}),
+        ...(args.handoffMode !== undefined ? { handoffMode: args.handoffMode } : {}),
       })
       try {
         await writeJobRecordAtomic(stateDirPath, record)
@@ -496,17 +557,68 @@ export async function runDetachedJob(params: {
   }
 
   if (await hasJobCancelMarker(stateDirPath, safeJobId)) {
+    const durationMs = Math.max(0, Date.now() - Date.parse(existing.createdAt))
+    const errorMessage = 'Job cancelled before worker started'
+    let cancelReportPath: string | undefined
+    let cancelTaskStep: number | undefined
+    try {
+      if (existing.taskId) {
+        const committed = await commitTaskStep({
+          workdir: existing.workdir,
+          allowedRoots: loaded.config.security.canonicalAllowedRoots,
+          resolvedStateDir: stateDir,
+          taskId: existing.taskId,
+          parentSteps: existing.parentSteps ?? [],
+          status: 'cancelled',
+          role: existing.role,
+          tool: existing.tool,
+          access: existing.access,
+          sessionSlot: existing.sessionSlot,
+          sessionId: existing.sessionId ?? '',
+          reusedSession: false,
+          resumeFallback: false,
+          truncated: false,
+          durationMs,
+          workerOutput: formatFailureDiagnosticOutput({ errorMessage }),
+          jobId: safeJobId,
+          error: errorMessage,
+        })
+        cancelReportPath = committed.reportPath
+        cancelTaskStep = committed.stepRecord.step
+      } else {
+        const persisted = await persistWorkerReport({
+          workdir: existing.workdir,
+          resolvedStateDir: stateDir,
+          status: 'cancelled',
+          role: existing.role,
+          tool: existing.tool,
+          access: existing.access,
+          sessionSlot: existing.sessionSlot,
+          sessionId: existing.sessionId ?? '',
+          reusedSession: false,
+          resumeFallback: false,
+          truncated: false,
+          durationMs,
+          workerOutput: formatFailureDiagnosticOutput({ errorMessage }),
+        })
+        cancelReportPath = persisted.reportPath
+      }
+    } catch {
+      // Best-effort diagnostic report persistence.
+    }
     const cancelledRecord = await updateJobRecord(stateDirPath, safeJobId, (cur) => ({
       ...cur,
       wrapperPid: process.pid,
       status: 'cancelled',
       finishedAt: new Date().toISOString(),
-      durationMs: Math.max(0, Date.now() - Date.parse(cur.createdAt)),
+      durationMs,
       reusedSession: cur.reusedSession ?? false,
       resumeFallback: cur.resumeFallback ?? false,
       truncated: cur.truncated ?? false,
       changedFilesCount: cur.changedFilesCount ?? 0,
-      error: 'Job cancelled before worker started',
+      ...(cancelReportPath ? { reportPath: cancelReportPath } : {}),
+      ...(cancelTaskStep !== undefined ? { taskStep: cancelTaskStep } : {}),
+      error: errorMessage,
     }))
     await removeJobCancelMarker(stateDirPath, safeJobId)
     return cancelledRecord
@@ -570,10 +682,15 @@ export async function runDetachedJob(params: {
         worktreeName: activeRecord.worktreeName,
         baseRef: activeRecord.baseRef,
         keepWorktree: handoff.keepWorktree,
+        taskId: handoff.taskId ?? activeRecord.taskId,
+        fromSteps: handoff.fromSteps ?? activeRecord.parentSteps,
+        contextFiles: handoff.contextFiles,
+        handoffMode: handoff.handoffMode,
       },
       ac.signal,
       {
         skipWorkdirSemaphore: true,
+        jobId: safeJobId,
         onSlotLockAcquired: async () => {
           if (cancelRequested || ac.signal.aborted || (await hasJobCancelMarker(stateDirPath, safeJobId))) {
             triggerCancel()
@@ -634,6 +751,8 @@ export async function runDetachedJob(params: {
       truncated: result.truncated,
       changedFilesCount: result.verification?.changedFilesCount ?? 0,
       ...(result.reportPath ? { reportPath: result.reportPath } : {}),
+      ...(result.taskStep !== undefined ? { taskStep: result.taskStep } : {}),
+      ...(result.parentSteps ? { parentSteps: result.parentSteps } : {}),
       ...(result.verification ? { verification: result.verification } : {}),
       summary: result.output,
     }))
@@ -666,6 +785,74 @@ export async function runDetachedJob(params: {
           ? err.message
           : String(err)
 
+    // Reuse report already persisted by executeWrangle when available; otherwise persist best-effort report (REQ-HRD-03).
+    let reportPath: string | undefined =
+      err instanceof ToolRunError && err.reportPath ? err.reportPath : undefined
+    let failedTaskStep: number | undefined
+    if (!reportPath) {
+      const reportStatus: ReportStatus =
+        terminalStatus === 'timed_out'
+          ? 'timed_out'
+          : terminalStatus === 'cancelled'
+            ? 'cancelled'
+            : 'failed'
+      try {
+        const failureBody = formatFailureDiagnosticOutput({
+          errorMessage,
+          exitCode,
+          stderrExcerpt: err instanceof ToolRunError ? err.stderrExcerpt : undefined,
+          stdoutExcerpt: err instanceof ToolRunError ? err.stdoutExcerpt : undefined,
+        })
+        if (activeRecord.taskId) {
+          const committed = await commitTaskStep({
+            workdir: activeRecord.workdir,
+            allowedRoots: loaded.config.security.canonicalAllowedRoots,
+            resolvedStateDir: stateDir,
+            taskId: activeRecord.taskId,
+            parentSteps: activeRecord.parentSteps ?? [],
+            status: reportStatus,
+            role: activeRecord.role,
+            tool: activeRecord.tool,
+            access: activeRecord.access,
+            sessionSlot: activeRecord.sessionSlot,
+            sessionId: activeRecord.sessionId ?? '',
+            reusedSession: activeRecord.reusedSession ?? false,
+            resumeFallback: activeRecord.resumeFallback ?? false,
+            truncated: false,
+            durationMs,
+            exitCode,
+            verification: partialVerification,
+            workerOutput: failureBody,
+            jobId: safeJobId,
+            error: errorMessage,
+          })
+          reportPath = committed.reportPath
+          failedTaskStep = committed.stepRecord.step
+        } else {
+          const persisted = await persistWorkerReport({
+            workdir: activeRecord.workdir,
+            resolvedStateDir: stateDir,
+            status: reportStatus,
+            role: activeRecord.role,
+            tool: activeRecord.tool,
+            access: activeRecord.access,
+            sessionSlot: activeRecord.sessionSlot,
+            sessionId: activeRecord.sessionId ?? '',
+            reusedSession: activeRecord.reusedSession ?? false,
+            resumeFallback: activeRecord.resumeFallback ?? false,
+            truncated: false,
+            durationMs,
+            exitCode,
+            verification: partialVerification,
+            workerOutput: failureBody,
+          })
+          reportPath = persisted.reportPath
+        }
+      } catch {
+        // Best-effort only; never mask job failure recording.
+      }
+    }
+
     const finalRecord = await updateJobRecord(stateDirPath, safeJobId, (cur) => ({
       ...cur,
       status: terminalStatus,
@@ -678,6 +865,8 @@ export async function runDetachedJob(params: {
       truncated: cur.truncated ?? false,
       changedFilesCount: partialVerification?.changedFilesCount ?? cur.changedFilesCount ?? 0,
       ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(reportPath ? { reportPath } : {}),
+      ...(failedTaskStep !== undefined ? { taskStep: failedTaskStep } : {}),
       ...(partialVerification ? { verification: partialVerification } : {}),
       error: errorMessage,
     }))
@@ -728,6 +917,64 @@ export async function cancelJob(
 
   const partialVerification = await tryComputePartialWorktreeVerification(latest, stateDir.dirPath)
   const finishedAt = new Date().toISOString()
+  const preCheck = (await readJobRecordAtStateDir(stateDir.dirPath, safeId)) ?? latest
+  let cancelReportPath: string | undefined = preCheck.reportPath
+  let cancelTaskStep: number | undefined = preCheck.taskStep
+  if (!isTerminalJobStatus(preCheck.status) && !cancelReportPath) {
+    const startMs = Date.parse(preCheck.startedAt ?? preCheck.createdAt)
+    const durationMs = Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0
+    try {
+      const cancelBody = formatFailureDiagnosticOutput({
+        errorMessage: 'Job cancelled by caller',
+      })
+      if (preCheck.taskId) {
+        const committed = await commitTaskStep({
+          workdir: preCheck.workdir,
+          allowedRoots,
+          resolvedStateDir: stateDir,
+          taskId: preCheck.taskId,
+          parentSteps: preCheck.parentSteps ?? [],
+          status: 'cancelled',
+          role: preCheck.role,
+          tool: preCheck.tool,
+          access: preCheck.access,
+          sessionSlot: preCheck.sessionSlot,
+          sessionId: preCheck.sessionId ?? '',
+          reusedSession: preCheck.reusedSession ?? false,
+          resumeFallback: preCheck.resumeFallback ?? false,
+          truncated: false,
+          durationMs,
+          verification: partialVerification,
+          workerOutput: cancelBody,
+          jobId: safeId,
+          error: 'Job cancelled by caller',
+          signal,
+        })
+        cancelReportPath = committed.reportPath
+        cancelTaskStep = committed.stepRecord.step
+      } else {
+        const persisted = await persistWorkerReport({
+          workdir: preCheck.workdir,
+          resolvedStateDir: stateDir,
+          status: 'cancelled',
+          role: preCheck.role,
+          tool: preCheck.tool,
+          access: preCheck.access,
+          sessionSlot: preCheck.sessionSlot,
+          sessionId: preCheck.sessionId ?? '',
+          reusedSession: preCheck.reusedSession ?? false,
+          resumeFallback: preCheck.resumeFallback ?? false,
+          truncated: false,
+          durationMs,
+          verification: partialVerification,
+          workerOutput: cancelBody,
+        })
+        cancelReportPath = persisted.reportPath
+      }
+    } catch {
+      // Best-effort diagnostic report persistence.
+    }
+  }
 
   // 3. Mark cancelled under per-job lock (no-op if wrapper already wrote a terminal state).
   const finalRecord = await updateJobRecord(
@@ -745,6 +992,8 @@ export async function cancelJob(
         resumeFallback: cur.resumeFallback ?? false,
         truncated: cur.truncated ?? false,
         changedFilesCount: partialVerification?.changedFilesCount ?? cur.changedFilesCount ?? 0,
+        ...(cancelReportPath ? { reportPath: cur.reportPath ?? cancelReportPath } : {}),
+        ...(cancelTaskStep !== undefined ? { taskStep: cur.taskStep ?? cancelTaskStep } : {}),
         ...(partialVerification ? { verification: partialVerification } : {}),
         error: 'Job cancelled by caller',
       }

@@ -16,6 +16,7 @@ export {
 export {
   ConfigNotFoundError,
   ConfigValidationError,
+  getConfigFingerprint,
   getConfigMtimeMs,
   getPrimaryConfigPath,
   loadConfig,
@@ -56,14 +57,22 @@ export { executeWrangle, type ExecuteWrangleOptions, type WrangleArgs } from './
 export {
   DEFAULT_METADATA_LOCK_STALE_MS,
   LOCKS_DIR_NAME,
+  SYNC_LEASE_PREFIX,
+  SYNC_LEASE_SUFFIX,
   acquireFileLock,
+  createSyncLease,
   getLockFilePath,
   isPidAlive,
+  listActiveSyncLeases,
   sanitizeLockName,
   withFileLock,
+  withWorkdirSyncLease,
   type AcquireFileLockOptions,
   type FileLockHandle,
   type LockFilePayload,
+  type SyncLeaseHandle,
+  type SyncLeasePayload,
+  type WorkdirSyncLeaseOptions,
 } from './file-lock.js'
 
 export {
@@ -133,22 +142,94 @@ export {
 } from './protocol.js'
 
 export {
+  DEFAULT_REPORT_RETENTION_HOURS,
   REPORTS_DIR_NAME,
   buildBoundedSummary,
   buildReportId,
+  formatFailureDiagnosticOutput,
   formatReportMarkdown,
   formatReportTimestamp,
   persistWorkerReport,
+  pruneReports,
   sanitizeRoleForFilename,
+  type FailureDiagnosticInput,
   type PersistWorkerReportParams,
   type PersistedWorkerReport,
+  type PruneReportsOptions,
+  type PruneReportsResult,
   type ReportStatus,
   type WorkerReportInput,
 } from './reports.js'
 
+export {
+  DEFAULT_STEP_HANDOFF_EXCERPT_CHARS,
+  DEFAULT_TASK_RETENTION_HOURS,
+  TASK_BRIEF_FILE_NAME,
+  TASK_HANDOFF_FILE_NAME,
+  TASK_META_FILE_NAME,
+  TASK_STEPS_DIR_NAME,
+  TASK_TIMELINE_FILE_NAME,
+  TASKS_DIR_NAME,
+  buildStepFilename,
+  closeTask,
+  commitTaskStep,
+  createTask,
+  ensureTaskForExecution,
+  exportTask,
+  extractHandoffSection,
+  formatStepNumber,
+  generateTaskId,
+  getLeafStepNumbers,
+  getTask,
+  getTaskWorkspacePaths,
+  getTasksDirPath,
+  listTasks,
+  pruneTasks,
+  renderBriefMarkdown,
+  renderHandoffMarkdown,
+  renderTimelineMarkdown,
+  updateTask,
+  validateTaskId,
+  withTaskLock,
+  type CloseTaskOptions,
+  type CommitTaskStepParams,
+  type CommitTaskStepResult,
+  type CreateTaskOptions,
+  type CreateTaskResult,
+  type ExportTaskResult,
+  type GetTaskOptions,
+  type GetTaskResult,
+  type PruneTasksOptions,
+  type PruneTasksResult,
+  type TaskStatusFilter,
+  type TaskWorkspacePaths,
+  type UpdateTaskOptions,
+} from './task-store.js'
+
+export {
+  ARGV_SAFE_EXCERPT_PROMPT_CHARS,
+  TASK_HANDOFF_BOUNDARY_BEGIN,
+  TASK_HANDOFF_BOUNDARY_END,
+  prepareTaskHandoff,
+  prependTaskHandoff,
+  resolveParentStepsForTask,
+  resolveValidatedContextFiles,
+  type PreparedTaskHandoff,
+  type ValidatedContextFile,
+} from './handoff.js'
+
 export { diffGitStatus, runTool } from './run-tool.js'
 
-export { probeAllBinaries, probeToolBinary, testToolRoundtrip } from './probe.js'
+export {
+  MAX_PROBE_TIMEOUT_MS,
+  MIN_PROBE_TIMEOUT_MS,
+  PROBE_TIMEOUT_MS,
+  probeAllBinaries,
+  probeToolBinary,
+  resolveProbeTimeoutMs,
+  testToolRoundtrip,
+  type ProbeToolOptions,
+} from './probe.js'
 
 export { buildWrangleDescription, formatHeader, lintDescriptions } from './description.js'
 

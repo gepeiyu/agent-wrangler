@@ -35,6 +35,8 @@ import {
   detectInstalledPresets,
   expandPresetNames,
   getDefaultPresetsForHost,
+  hostToPresetName,
+  normalizePresetName,
   parseWritePolicySpec,
   type HostTarget,
 } from '../src/presets.js'
@@ -54,7 +56,7 @@ afterAll(async () => {
 })
 
 describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descriptions', () => {
-  it('validates all 6 presets via --presets all, emits valid schema URL, and passes description lint cleanly', async () => {
+  it('validates all 7 presets via --presets all, emits valid schema URL, and passes description lint cleanly', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
     expect(raw.$schema).toBe(CONFIG_SCHEMA_URL)
     expect(raw.tools.map((t) => t.name)).toEqual([...ALL_PRESET_NAMES])
@@ -291,6 +293,122 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     expect(geminiResumeArgs).toContain('yolo')
   })
 
+  it('SPEC-006 REQ-HRD-01 & REQ-HRD-05: supports built-in opencode worker preset, bidirectional agy<->opencode detection, and codex resume accessArgs parity', async () => {
+    // 1. opencode preset metadata, JSONL event extraction, and policy switching
+    const ocPreset = TOOL_PRESETS.opencode!
+    expect(ocPreset.command).toBe('opencode')
+    expect(ocPreset.promptVia).toBe('stdin')
+    expect(ocPreset.accessArgs?.readonly).toEqual(['--agent', 'plan'])
+    expect(WRITE_POLICY_ARGS.opencode).toEqual({ full: ['--auto'], safe: [] })
+    expect(normalizePresetName('open-code')).toBe('opencode')
+    expect(hostToPresetName('opencode')).toBe('opencode')
+
+    const ocJsonlFixture = [
+      JSON.stringify({
+        type: 'step_start',
+        timestamp: 1767036059000,
+        sessionID: 'ses_494719016ffe85dkDMj0FPRbHK',
+        part: { id: 'prt_1', type: 'step-start' },
+      }),
+      JSON.stringify({
+        type: 'text',
+        timestamp: 1767036059338,
+        sessionID: 'ses_494719016ffe85dkDMj0FPRbHK',
+        part: {
+          id: 'prt_2',
+          sessionID: 'ses_494719016ffe85dkDMj0FPRbHK',
+          messageID: 'msg_1',
+          type: 'text',
+          text: 'OpenCode final summary output',
+        },
+      }),
+      JSON.stringify({
+        type: 'step_finish',
+        timestamp: 1767036059900,
+        sessionID: 'ses_494719016ffe85dkDMj0FPRbHK',
+        part: { id: 'prt_3', type: 'step-finish', reason: 'stop' },
+      }),
+    ].join('\n')
+
+    expect(extractSessionId(ocPreset, ocJsonlFixture)).toBe('ses_494719016ffe85dkDMj0FPRbHK')
+    expect(await extractResult(ocPreset, ocJsonlFixture)).toBe('OpenCode final summary output')
+
+    const ocCreateWrite = renderTemplate(ocPreset.createTemplate, {
+      accessArgs: WRITE_POLICY_ARGS.opencode.full,
+    })
+    expect(ocCreateWrite).toEqual(['run', '--format', 'json', '--auto'])
+    const ocResumeRo = renderTemplate(ocPreset.resumeTemplate, {
+      sessionId: 'ses_abc',
+      accessArgs: ocPreset.accessArgs!.readonly,
+    })
+    expect(ocResumeRo).toEqual(['run', '--format', 'json', '-s', 'ses_abc', '--agent', 'plan'])
+
+    const ocStarter = createStarterConfig({
+      allowedRoots: [tmpRoot],
+      presetNames: ['opencode'],
+      writePolicy: 'full',
+    })
+    expect(ocStarter.roles.some((r) => r.name === 'opencode_exec' && r.tool === 'opencode')).toBe(
+      true,
+    )
+    const { warnings: ocWarnings } = await validateConfig(ocStarter)
+    expect(ocWarnings.some((w) => w.includes('--auto'))).toBe(true)
+    expect(applyWritePolicy(ocStarter.tools[0]!, 'safe')).toBe(true)
+    expect(ocStarter.tools[0]!.accessArgs?.write).toEqual([])
+
+    // 2. Bidirectional PATH detection: setup agy includes opencode; setup opencode excludes opencode
+    const pairBinDir = path.join(tmpRoot, 'agy-opencode-pair-bin')
+    await mkdir(pairBinDir, { recursive: true })
+    const mkBin = async (name: string) => {
+      if (process.platform === 'win32') {
+        await writeFile(path.join(pairBinDir, `${name}.exe`), 'MZ', 'utf8')
+      } else {
+        const p = path.join(pairBinDir, name)
+        await writeFile(p, '#!/bin/sh\n', 'utf8')
+        await chmod(p, 0o755)
+      }
+    }
+    await mkBin('agy')
+    await mkBin('opencode')
+    const pairEnv: NodeJS.ProcessEnv = { PATH: pairBinDir, Path: pairBinDir }
+    expect(await detectInstalledPresets({ excludeHost: 'agy', env: pairEnv })).toEqual(['opencode'])
+    expect(await detectInstalledPresets({ excludeHost: 'opencode', env: pairEnv })).toEqual([
+      'antigravity',
+    ])
+
+    // 3. REQ-HRD-05: codex create + resume {{accessArgs}} parity (safe, full, readonly)
+    const codexPreset = TOOL_PRESETS.codex!
+    expect(codexPreset.createTemplate).toContain('{{accessArgs}}')
+    expect(codexPreset.resumeTemplate).toContain('{{accessArgs}}')
+    expect(codexPreset.accessArgs?.readonly).toEqual(['-c', 'sandbox_mode="read-only"'])
+
+    const codexCreateSafe = renderTemplate(codexPreset.createTemplate, {
+      outputFile: '/tmp/out.txt',
+      accessArgs: WRITE_POLICY_ARGS.codex.safe,
+    })
+    const codexResumeSafe = renderTemplate(codexPreset.resumeTemplate, {
+      sessionId: 'thr-123',
+      outputFile: '/tmp/out.txt',
+      accessArgs: WRITE_POLICY_ARGS.codex.safe,
+    })
+    expect(codexCreateSafe).toContain('--full-auto')
+    expect(codexResumeSafe).toContain('--full-auto')
+
+    const codexCreateRo = renderTemplate(codexPreset.createTemplate, {
+      outputFile: '/tmp/out.txt',
+      accessArgs: codexPreset.accessArgs!.readonly,
+    })
+    const codexResumeRo = renderTemplate(codexPreset.resumeTemplate, {
+      sessionId: 'thr-123',
+      outputFile: '/tmp/out.txt',
+      accessArgs: codexPreset.accessArgs!.readonly,
+    })
+    expect(codexCreateRo).toContain('-c')
+    expect(codexCreateRo).toContain('sandbox_mode="read-only"')
+    expect(codexResumeRo).toContain('-c')
+    expect(codexResumeRo).toContain('sandbox_mode="read-only"')
+  })
+
   it('produces English host-agnostic descriptions, English SKILL.md covering all 6 MCP tools, and dynamic SERVER_VERSION', async () => {
     const raw = createStarterConfig({ allowedRoots: [tmpRoot], presetNames: ['all'] })
     const { config } = await validateConfig(raw)
@@ -301,6 +419,7 @@ describe('Universal Presets, Write Policies, PATH Auto-Detect & English Descript
     expect(desc).toContain('cursor_exec')
     expect(desc).toContain('qoder_exec')
     expect(desc).toContain('gemini_exec')
+    expect(desc).toContain('opencode_exec')
     expect(/[\u4e00-\u9fff]/.test(desc)).toBe(false)
 
     const skillText = await readFile(getBundledSkillFilePath(), 'utf8')

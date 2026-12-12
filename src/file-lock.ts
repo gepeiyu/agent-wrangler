@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ToolRunError } from './types.js'
 
 export const LOCKS_DIR_NAME = 'locks'
+export const SYNC_LEASE_PREFIX = 'active-sync-'
+export const SYNC_LEASE_SUFFIX = '.lease'
 export const DEFAULT_METADATA_LOCK_STALE_MS = 30_000
 const DEFAULT_INITIAL_RETRY_MS = 25
 const DEFAULT_MAX_RETRY_MS = 150
@@ -35,6 +37,28 @@ export interface FileLockHandle {
   token: string
   key: string
   release: () => Promise<void>
+}
+
+export interface SyncLeasePayload {
+  pid: number
+  token: string
+  createdAt: string
+  role?: string
+}
+
+export interface SyncLeaseHandle {
+  leasePath: string
+  token: string
+  pid: number
+  release: () => Promise<void>
+}
+
+export interface WorkdirSyncLeaseOptions {
+  role?: string
+  signal?: AbortSignal
+  getExternalActiveCount?: () => Promise<number>
+  initialRetryMs?: number
+  maxRetryMs?: number
 }
 
 /**
@@ -321,5 +345,178 @@ export async function withFileLock<T>(
     return await fn()
   } finally {
     await handle.release()
+  }
+}
+
+function parseSyncLeasePayload(raw: string): SyncLeasePayload | null {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const obj = parsed as Record<string, unknown>
+    if (
+      typeof obj.pid !== 'number' ||
+      !Number.isInteger(obj.pid) ||
+      obj.pid <= 0 ||
+      typeof obj.token !== 'string' ||
+      obj.token.length === 0 ||
+      typeof obj.createdAt !== 'string'
+    ) {
+      return null
+    }
+    return {
+      pid: obj.pid,
+      token: obj.token,
+      createdAt: obj.createdAt,
+      ...(typeof obj.role === 'string' && obj.role.length > 0 ? { role: obj.role } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Enumerate active cross-process synchronous execution leases under `<stateDir>/locks/`
+ * and lazily reclaim any lease files whose owning PID is no longer alive (REQ-HRD-04, INV-03).
+ */
+export async function listActiveSyncLeases(stateDirPath: string): Promise<SyncLeasePayload[]> {
+  const locksDir = path.join(stateDirPath, LOCKS_DIR_NAME)
+  let entries: string[]
+  try {
+    entries = await readdir(locksDir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return []
+    }
+    throw err
+  }
+
+  const active: SyncLeasePayload[] = []
+  for (const name of entries) {
+    if (!name.startsWith(SYNC_LEASE_PREFIX) || !name.endsWith(SYNC_LEASE_SUFFIX)) continue
+    const leasePath = path.join(locksDir, name)
+    let raw: string
+    try {
+      raw = await readFile(leasePath, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue
+      continue
+    }
+
+    const payload = parseSyncLeasePayload(raw)
+    if (payload) {
+      if (isPidAlive(payload.pid)) {
+        active.push(payload)
+      } else {
+        await rm(leasePath, { force: true }).catch(() => undefined)
+      }
+      continue
+    }
+
+    // Reclaim corrupt/half-written lease files older than grace window.
+    const info = await stat(leasePath).catch(() => null)
+    if (info && Date.now() - info.mtimeMs > CORRUPT_LOCK_GRACE_MS) {
+      await rm(leasePath, { force: true }).catch(() => undefined)
+    }
+  }
+
+  return active
+}
+
+/**
+ * Create a cross-process synchronous execution lease file under `<stateDir>/locks/` (REQ-HRD-04).
+ * Callers SHOULD invoke this while holding the `workdir` metadata lock to prevent TOCTOU races.
+ */
+export async function createSyncLease(
+  stateDirPath: string,
+  role?: string,
+): Promise<SyncLeaseHandle> {
+  const locksDir = path.join(stateDirPath, LOCKS_DIR_NAME)
+  await mkdir(locksDir, { recursive: true })
+
+  const token = randomBytes(8).toString('hex')
+  const leasePath = path.join(
+    locksDir,
+    `${SYNC_LEASE_PREFIX}${process.pid}-${token}${SYNC_LEASE_SUFFIX}`,
+  )
+  const payload: SyncLeasePayload = {
+    pid: process.pid,
+    token,
+    createdAt: new Date().toISOString(),
+    ...(role ? { role } : {}),
+  }
+
+  const fh = await open(leasePath, 'wx')
+  try {
+    await fh.writeFile(JSON.stringify(payload) + '\n', 'utf8')
+  } catch (err) {
+    await fh.close().catch(() => undefined)
+    await rm(leasePath, { force: true }).catch(() => undefined)
+    throw err
+  }
+  await fh.close()
+
+  let released = false
+  return {
+    leasePath,
+    token,
+    pid: process.pid,
+    release: async () => {
+      if (released) return
+      released = true
+      await rm(leasePath, { force: true }).catch(() => undefined)
+    },
+  }
+}
+
+/**
+ * Acquire a cross-process synchronous workdir concurrency lease bounded by `maxConcurrent`
+ * (combining active sync leases and any external active count such as async jobs),
+ * waiting abortably when full and always releasing the lease in `finally` (REQ-HRD-04, INV-03).
+ */
+export async function withWorkdirSyncLease<T>(
+  stateDirPath: string,
+  maxConcurrent: number,
+  options: WorkdirSyncLeaseOptions,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const { signal } = options
+  const limit = Math.max(1, maxConcurrent)
+  const initialRetryMs = Math.max(10, options.initialRetryMs ?? 40)
+  const maxRetryMs = Math.max(initialRetryMs, options.maxRetryMs ?? 200)
+  let currentBackoff = initialRetryMs
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new ToolRunError('aborted', 'Aborted while waiting for workdir concurrency slot')
+    }
+
+    const lease = await withFileLock(
+      stateDirPath,
+      'workdir',
+      { staleMs: DEFAULT_METADATA_LOCK_STALE_MS, signal },
+      async () => {
+        const activeSync = await listActiveSyncLeases(stateDirPath)
+        const externalActive = options.getExternalActiveCount
+          ? await options.getExternalActiveCount()
+          : 0
+        if (activeSync.length + externalActive < limit) {
+          return await createSyncLease(stateDirPath, options.role)
+        }
+        return null
+      },
+    )
+
+    if (lease) {
+      try {
+        return await fn()
+      } finally {
+        await lease.release()
+      }
+    }
+
+    const jitter = 0.75 + Math.random() * 0.5
+    const delayMs = Math.min(maxRetryMs, Math.max(10, Math.round(currentBackoff * jitter)))
+    currentBackoff = Math.min(maxRetryMs, Math.round(currentBackoff * 1.4))
+    await abortableSleep(delayMs, signal, 'workdir concurrency slot')
   }
 }

@@ -688,4 +688,83 @@ describe('Wrangle end-to-end orchestration (§14-A #3-#12)', () => {
     })
     expect(fakeCommittedHeader).toContain('commits=2')
   })
+
+  it('SPEC-006 REQ-HRD-02: readonlyViolations displays non-ASCII filename 测试报告.md without octal escapes', async () => {
+    const cnRepo = path.join(rootDir, 'cn-readonly-flow')
+    await mkdir(cnRepo, { recursive: true })
+    await execFileAsync('git', ['init', '-q'], { cwd: cnRepo, windowsHide: true })
+    await execFileAsync('git', ['config', 'user.email', 'test@local'], { cwd: cnRepo, windowsHide: true })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: cnRepo, windowsHide: true })
+    await writeFile(path.join(cnRepo, '.git', 'info', 'exclude'), '.mock-cli-sessions/\n.agent-wrangler/\n', {
+      flag: 'a',
+    })
+    await writeFile(path.join(cnRepo, 'README.md'), 'hi\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: cnRepo, windowsHide: true })
+    await execFileAsync('git', ['commit', '-q', '-m', 'init'], { cwd: cnRepo, windowsHide: true })
+
+    const cfg = await buildMockConfig([rootDir], {
+      tools: [
+        {
+          name: 'planner-cli',
+          description: 'Readonly mock with forced CJK write',
+          command: process.execPath,
+          promptVia: 'argv',
+          createTemplate: [
+            mockCliPath,
+            '--mode',
+            'json',
+            '--write-file',
+            '测试报告.md',
+            '--force-write',
+            '{{accessArgs}}',
+            '--prompt',
+            '{{prompt}}',
+          ],
+          resumeTemplate: [
+            mockCliPath,
+            '--mode',
+            'json',
+            '{{accessArgs}}',
+            '--resume',
+            '{{sessionId}}',
+            '--prompt',
+            '{{prompt}}',
+          ],
+          accessArgs: { readonly: ['--access', 'readonly'], write: ['--access', 'write'] },
+          result: { from: 'json', path: 'result' },
+          sessionIdPath: 'session_id',
+        },
+        {
+          name: 'executor-cli',
+          description: 'Write executor',
+          command: process.execPath,
+          promptVia: 'stdin',
+          createTemplate: [mockCliPath, '--mode', 'file', '--stdin', '{{accessArgs}}', '--output-file', '{{outputFile}}'],
+          resumeTemplate: [
+            mockCliPath,
+            '--mode',
+            'file',
+            '--stdin',
+            '{{accessArgs}}',
+            '--resume',
+            '{{sessionId}}',
+            '--output-file',
+            '{{outputFile}}',
+          ],
+          accessArgs: { readonly: ['--access', 'readonly'], write: ['--access', 'write'] },
+          result: { from: 'file' },
+          sessionIdPath: 'thread_id',
+        },
+      ],
+    })
+
+    const res = await executeWrangle(cfg, {
+      role: 'planning',
+      workdir: cnRepo,
+      prompt: 'Inspect repo',
+    })
+    expect(res.output).toContain('[warning] Readonly role')
+    expect(res.output).toContain('测试报告.md')
+    expect(res.output).not.toMatch(/\\[0-7]{3}/)
+  })
 })

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,10 +10,11 @@ import {
   buildBoundedSummary,
   buildReportId,
   formatReportMarkdown,
+  pruneReports,
   sanitizeRoleForFilename,
 } from '../src/reports.js'
 import { STATE_DIR_NAME } from '../src/session-store.js'
-import type { RawWranglerConfig, WranglerConfig } from '../src/types.js'
+import { ToolRunError, type RawWranglerConfig, type WranglerConfig } from '../src/types.js'
 import { executeWrangle } from '../src/wrangler.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -311,5 +312,173 @@ describe('SPEC-002 Always-persisted worker reports & deterministic bounded summa
     expect(res.output).toContain('[warning] Failed to persist worker report:')
     expect(res.output).toContain('A'.repeat(250))
     expect(formatHeader(res)).not.toContain('report=')
+  })
+
+  it('SPEC-006 Scenario HRD-C (REQ-HRD-03): persists diagnostic reports on sync failure, timeout, and abort without leaking raw prompt', async () => {
+    const proj = path.join(tmpRoot, 'hrd-c-sync-fail')
+    await mkdir(path.join(proj, STATE_DIR_NAME), { recursive: true })
+    const secretPrompt = 'TOP_SECRET_FAILURE_PROMPT_TOKEN_XYZ999'
+
+    const makeFailCfg = async (extraArgs: string[], timeoutMs = 15_000): Promise<WranglerConfig> => {
+      const raw: RawWranglerConfig = {
+        tools: [
+          {
+            name: 'fail-mock',
+            description: 'Failure diagnostic mock CLI',
+            command: process.execPath,
+            promptVia: 'stdin',
+            createTemplate: [mockCliPath, '--mode', 'stdout', '--stdin', ...extraArgs, '{{accessArgs}}'],
+            resumeTemplate: [
+              mockCliPath,
+              '--mode',
+              'stdout',
+              '--stdin',
+              ...extraArgs,
+              '{{accessArgs}}',
+              '--resume',
+              '{{sessionId}}',
+            ],
+            accessArgs: { readonly: ['--access', 'readonly'], write: ['--access', 'write'] },
+            result: { from: 'stdout' },
+            sessionIdRegex: 'session=([A-Za-z0-9-]+)',
+          },
+        ],
+        roles: [
+          {
+            name: 'execution',
+            tool: 'fail-mock',
+            sessionSlot: 'exec',
+            access: 'write',
+            description: 'Use for coding. Avoid planning. Precondition: spec. Output: code.',
+          },
+        ],
+        defaults: {
+          resume: true,
+          timeoutMs,
+          maxOutputChars: 10_000,
+        },
+        security: { allowedRoots: [tmpRoot] },
+      }
+      return (await validateConfig(raw)).config
+    }
+
+    // 1. Non-zero exit (code 2)
+    const exitCfg = await makeFailCfg(['--fail-exit', '2'])
+    let exitErr: ToolRunError | undefined
+    try {
+      await executeWrangle(exitCfg, { role: 'execution', workdir: proj, prompt: secretPrompt })
+      expect.unreachable('should fail with exit code 2')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ToolRunError)
+      exitErr = err as ToolRunError
+    }
+    expect(exitErr!.kind).toBe('exit')
+    expect(exitErr!.exitCode).toBe(2)
+    expect(exitErr!.reportPath).toBeDefined()
+    expect(exitErr!.message).toContain(`(diagnostic report: ${exitErr!.reportPath})`)
+    const exitReport = await readFile(exitErr!.reportPath!, 'utf8')
+    expect(exitReport).toContain('status: "failed"')
+    expect(exitReport).toContain('exitCode: 2')
+    expect(exitReport).toContain('fatal: internal execution error')
+    expect(exitReport).toContain('partial progress before crash')
+    expect(exitReport).not.toContain(secretPrompt)
+
+    // 2. Timeout
+    const timeoutCfg = await makeFailCfg(['--sleep-ms', '4000'], 300)
+    let timeoutErr: ToolRunError | undefined
+    try {
+      await executeWrangle(timeoutCfg, { role: 'execution', workdir: proj, prompt: secretPrompt })
+      expect.unreachable('should time out')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ToolRunError)
+      timeoutErr = err as ToolRunError
+    }
+    expect(timeoutErr!.kind).toBe('timeout')
+    expect(timeoutErr!.reportPath).toBeDefined()
+    const timeoutReport = await readFile(timeoutErr!.reportPath!, 'utf8')
+    expect(timeoutReport).toContain('status: "timed_out"')
+    expect(timeoutReport).not.toContain(secretPrompt)
+
+    // 3. AbortSignal cancellation (trigger abort deterministically once worker spawns)
+    const abortCfg = await makeFailCfg(['--sleep-ms', '5000'], 15_000)
+    const ac = new AbortController()
+    let abortErr: ToolRunError | undefined
+    try {
+      await executeWrangle(
+        abortCfg,
+        { role: 'execution', workdir: proj, prompt: secretPrompt },
+        ac.signal,
+        { onSpawn: () => setTimeout(() => ac.abort(new Error('cancel-now')), 100) },
+      )
+      expect.unreachable('should abort')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ToolRunError)
+      abortErr = err as ToolRunError
+    }
+    expect(abortErr!.kind).toBe('aborted')
+    expect(abortErr!.reportPath).toBeDefined()
+    const abortReport = await readFile(abortErr!.reportPath!, 'utf8')
+    expect(abortReport).toContain('status: "cancelled"')
+    expect(abortReport).not.toContain(secretPrompt)
+
+    // 4. Edge Case: unwritable reports directory MUST NOT mask original ToolRunError
+    const blockedProj = path.join(tmpRoot, 'hrd-c-blocked-reports')
+    await mkdir(path.join(blockedProj, STATE_DIR_NAME), { recursive: true })
+    await writeFile(path.join(blockedProj, STATE_DIR_NAME, REPORTS_DIR_NAME), 'blocker', 'utf8')
+    let maskedCheck: ToolRunError | undefined
+    try {
+      await executeWrangle(exitCfg, { role: 'execution', workdir: blockedProj, prompt: 'fail me' })
+      expect.unreachable('should throw original ToolRunError')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ToolRunError)
+      maskedCheck = err as ToolRunError
+    }
+    expect(maskedCheck!.kind).toBe('exit')
+    expect(maskedCheck!.exitCode).toBe(2)
+    expect(maskedCheck!.reportPath).toBeUndefined()
+    expect(maskedCheck!.message).toContain('exited with code 2')
+    expect(maskedCheck!.message).toContain('warning: failed to persist diagnostic report')
+  }, 20_000)
+
+  it('SPEC-006 REQ-HRD-07: pruneReports removes aged or all .md reports safely without touching non-report files or missing dirs', async () => {
+    // Missing reports dir -> clean empty result
+    const emptyProj = path.join(tmpRoot, 'prune-empty-proj')
+    await mkdir(emptyProj, { recursive: true })
+    expect(await pruneReports(emptyProj, [tmpRoot])).toEqual({ pruned: [], kept: 0 })
+
+    // Populated reports dir with old .md, recent .md, non-.md file, and nested dir
+    const popProj = path.join(tmpRoot, 'prune-populated-proj')
+    const reportsDir = path.join(popProj, STATE_DIR_NAME, REPORTS_DIR_NAME)
+    await mkdir(path.join(reportsDir, 'nested-dir'), { recursive: true })
+    const oldMd = path.join(reportsDir, '20260101-000000-execution-aaaaaa.md')
+    const newMd = path.join(reportsDir, '20261212-120000-execution-bbbbbb.md')
+    const noteTxt = path.join(reportsDir, 'keep-me.txt')
+    await writeFile(oldMd, '# old\n', 'utf8')
+    await writeFile(newMd, '# new\n', 'utf8')
+    await writeFile(noteTxt, 'not a report\n', 'utf8')
+
+    const nowMs = Date.now()
+    const oldDate = new Date(nowMs - 200 * 3_600_000) // 200h ago
+    const newDate = new Date(nowMs - 2 * 3_600_000) // 2h ago
+    await utimes(oldMd, oldDate, oldDate)
+    await utimes(newMd, newDate, newDate)
+
+    const aged = await pruneReports(popProj, [tmpRoot], { olderThanHours: 168, nowMs })
+    expect(aged.pruned).toEqual(['20260101-000000-execution-aaaaaa.md'])
+    expect(aged.kept).toBe(1)
+
+    const remainingAfterAged = await readdir(reportsDir)
+    expect(remainingAfterAged).toContain('20261212-120000-execution-bbbbbb.md')
+    expect(remainingAfterAged).toContain('keep-me.txt')
+    expect(remainingAfterAged).toContain('nested-dir')
+
+    // Prune all .md reports -> removes newMd but keeps non-.md & nested dir
+    const allRes = await pruneReports(popProj, [tmpRoot], { all: true })
+    expect(allRes.pruned).toEqual(['20261212-120000-execution-bbbbbb.md'])
+    expect(allRes.kept).toBe(0)
+    const remainingAfterAll = await readdir(reportsDir)
+    expect(remainingAfterAll).not.toContain('20261212-120000-execution-bbbbbb.md')
+    expect(remainingAfterAll).toContain('keep-me.txt')
+    expect(remainingAfterAll).toContain('nested-dir')
   })
 })

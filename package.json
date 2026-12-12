@@ -1,7 +1,7 @@
 {
   "name": "agent-wrangler",
-  "version": "0.5.0",
-  "description": "Universal MCP Server, Open Agent Skill, and CLI for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, Gemini CLI, or custom CLIs) with Git worktree isolation, WRANGLER.md conventions, and daemonless async jobs.",
+  "version": "0.6.0",
+  "description": "Universal MCP Server, Open Agent Skill, and CLI for orchestrating local headless coding CLI agents (Antigravity, Codex, Claude Code, Cursor, Qoder, Gemini CLI, OpenCode, or custom CLIs) with Git worktree isolation, WRANGLER.md conventions, and daemonless async jobs.",
   "license": "MIT",
   "keywords": [
     "mcp",

@@ -4,6 +4,13 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
+  MAX_PROBE_TIMEOUT_MS,
+  MIN_PROBE_TIMEOUT_MS,
+  PROBE_TIMEOUT_MS,
+  probeToolBinary,
+  resolveProbeTimeoutMs,
+} from '../src/probe.js'
+import {
   assertArgLengthWithinLimit,
   parseWindowsCmdShim,
   spawnCli,
@@ -188,5 +195,58 @@ describe('Template rendering, JSON/JSONL extraction, truncation, resume failure 
     })
     expect(outcome.timedOut).toBe(true)
     expect(Date.now() - t0).toBeLessThan(4000)
+  })
+
+  it('SPEC-006 REQ-HRD-01: defaults PROBE_TIMEOUT_MS to 10000ms and supports configurable timeoutMs & env override', async () => {
+    expect(PROBE_TIMEOUT_MS).toBe(10_000)
+    expect(resolveProbeTimeoutMs(undefined, {})).toBe(10_000)
+    expect(resolveProbeTimeoutMs(undefined, { AGENT_WRANGLER_PROBE_TIMEOUT_MS: '15000' })).toBe(
+      15_000,
+    )
+    expect(resolveProbeTimeoutMs(undefined, { AGENT_WRANGLER_PROBE_TIMEOUT_MS: '50' })).toBe(
+      MIN_PROBE_TIMEOUT_MS,
+    )
+    expect(resolveProbeTimeoutMs(undefined, { AGENT_WRANGLER_PROBE_TIMEOUT_MS: '9999999' })).toBe(
+      MAX_PROBE_TIMEOUT_MS,
+    )
+    expect(resolveProbeTimeoutMs(2500, { AGENT_WRANGLER_PROBE_TIMEOUT_MS: '15000' })).toBe(2500)
+    expect(resolveProbeTimeoutMs(undefined, { AGENT_WRANGLER_PROBE_TIMEOUT_MS: 'invalid' })).toBe(
+      10_000,
+    )
+
+    const okProbe = await probeToolBinary(
+      { name: 'node-fast', command: process.execPath },
+      undefined,
+      { timeoutMs: 5_000 },
+    )
+    expect(okProbe.ok).toBe(true)
+    expect(okProbe.version).toMatch(/^v\d+\./)
+
+    const slowScript = path.join(tmpDir, 'slow-version-probe.js')
+    await writeFile(slowScript, 'setTimeout(() => console.log("1.0.0"), 5000)\n', 'utf8')
+    let slowCmd = slowScript
+    if (process.platform === 'win32') {
+      slowCmd = path.join(tmpDir, 'slow-version-probe.cmd')
+      await writeFile(
+        slowCmd,
+        `@ECHO off\r\n"%_prog%" "%dp0%\\slow-version-probe.js" %*\r\n`,
+        'utf8',
+      )
+    } else {
+      await writeFile(
+        slowScript,
+        '#!/usr/bin/env node\nsetTimeout(() => console.log("1.0.0"), 5000)\n',
+        'utf8',
+      )
+      const { chmod } = await import('node:fs/promises')
+      await chmod(slowScript, 0o755)
+    }
+    const timedOut = await probeToolBinary(
+      { name: 'slow-cli', command: slowCmd },
+      undefined,
+      { timeoutMs: 250 },
+    )
+    expect(timedOut.ok).toBe(false)
+    expect(timedOut.error).toContain('250ms')
   })
 })

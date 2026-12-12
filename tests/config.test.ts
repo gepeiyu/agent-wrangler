@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   ConfigValidationError,
+  getConfigFingerprint,
   getConfigMtimeMs,
   getPrimaryConfigPath,
   loadConfig,
@@ -399,6 +400,10 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
       maxWranglerMdChars: 4000,
       maxSummaryChars: 4000,
       jobRetentionHours: 168,
+      reportRetentionHours: 168,
+      defaultHandoffMode: 'excerpt',
+      maxHandoffChars: 3000,
+      taskRetentionHours: 720,
     })
 
     // Verify config.schema.json consolidates all v0.5.0 fields with additionalProperties: false
@@ -438,6 +443,7 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
       default: 'none',
     })
     expect(dp.jobRetentionHours).toMatchObject({ type: 'integer', minimum: 1, default: 168 })
+    expect(dp.reportRetentionHours).toMatchObject({ type: 'integer', minimum: 1, default: 168 })
   })
 
   it('Review P2-3 regression: rejects unknown config properties matching additionalProperties: false and warns on --approval-mode yolo', async () => {
@@ -466,5 +472,47 @@ describe('Config validation (Appendix A #1-#13 + §6.5)', () => {
     expect(
       res.warnings.some((w) => w.includes('tools[0].accessArgs.write') && w.includes('--approval-mode yolo')),
     ).toBe(true)
+  })
+
+  it('SPEC-006 REQ-HRD-01/05/06/07: warns on --auto, keeps legacy codex config valid, validates reportRetentionHours, and computes composite config fingerprints', async () => {
+    // REQ-HRD-01: --auto permission-bypass warning
+    const ocRaw = makeValidConfig(tmpRoot)
+    ocRaw.tools[0]!.accessArgs!.write = ['--auto']
+    const ocRes = await validateConfig(ocRaw)
+    expect(
+      ocRes.warnings.some((w) => w.includes('tools[0].accessArgs.write') && w.includes('--auto')),
+    ).toBe(true)
+
+    // REQ-HRD-05: existing codex config without {{accessArgs}} in resumeTemplate remains valid
+    const legacyCodex = makeValidConfig(tmpRoot)
+    legacyCodex.tools[1]!.resumeTemplate = ['exec', 'resume', '{{sessionId}}', '-o', '{{outputFile}}']
+    await expect(validateConfig(legacyCodex)).resolves.toBeDefined()
+
+    // REQ-HRD-07: defaults.reportRetentionHours validation
+    const customRet = makeValidConfig(tmpRoot)
+    customRet.defaults.reportRetentionHours = 48
+    const retRes = await validateConfig(customRet)
+    expect(retRes.config.defaults.reportRetentionHours).toBe(48)
+
+    for (const badVal of [0, -10, 2.5]) {
+      const badRet = makeValidConfig(tmpRoot)
+      badRet.defaults.reportRetentionHours = badVal
+      await expectValidationError(badRet, 'defaults.reportRetentionHours')
+    }
+
+    // REQ-HRD-06: composite stat fingerprint detects content size change at identical mtimeMs
+    const fpFile = path.join(tmpRoot, 'fingerprint-test.json')
+    expect(await getConfigFingerprint(path.join(tmpRoot, 'no-such-fp.json'))).toBeNull()
+    const fixedTime = new Date(Date.now() - 10_000)
+    await writeFile(fpFile, '{"a":1}', 'utf8')
+    await utimes(fpFile, fixedTime, fixedTime)
+    const fp1 = await getConfigFingerprint(fpFile)
+    expect(fp1).not.toBeNull()
+
+    await writeFile(fpFile, '{"a":1,"extra":"longer-content"}', 'utf8')
+    await utimes(fpFile, fixedTime, fixedTime)
+    const fp2 = await getConfigFingerprint(fpFile)
+    expect(fp2).not.toBeNull()
+    expect(fp2).not.toBe(fp1)
   })
 })

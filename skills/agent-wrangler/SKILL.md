@@ -14,14 +14,15 @@ description: >-
 
 This skill guides **any MCP-compatible host agent or harness** (Antigravity, Claude Code, Codex, Cursor, Qoder, Gemini CLI, OpenCode, or any custom client) on how to delegate tasks to configured local headless CLI workers (`agy`, `codex`, `claude`, `agent`, `qodercli`, `gemini`, or custom CLIs) using `agent-wrangler` MCP tools.
 
-## Available MCP Tools (6 Tools)
+## Available MCP Tools (7 Tools)
 
-- `wrangle_agent` — Dispatch a synchronous task by configured role with per-project session continuity (`.agent-wrangler/sessions.json`), `readonly` / `write` access control, optional Git worktree isolation (`isolation: "worktree"`), automatic first-turn `WRANGLER.md` convention injection, and always-persisted full Markdown reports (`.agent-wrangler/reports/<id>.md`).
-- `wrangle_list_roles` — Inspect the active config path, configured tools, roles, session slots, and permissions; pass `workdir` to inspect saved project sessions and discovered `WRANGLER.md` project conventions (`projectConventions`).
+- `wrangle_agent` — Dispatch a synchronous task by configured role with per-project session continuity (`.agent-wrangler/sessions.json`), `readonly` / `write` access control, optional Git worktree isolation (`isolation: "worktree"`), automatic first-turn `WRANGLER.md` convention injection, optional full-chain task handoff (`taskId`, `fromSteps`, `contextFiles`, `handoffMode`), and always-persisted full Markdown reports.
+- `wrangle_list_roles` — Inspect the active config path, configured tools, roles, session slots, and permissions; pass `workdir` to inspect saved project sessions, discovered `WRANGLER.md` project conventions (`projectConventions`), and open tasks (`activeTasks`).
 - `wrangle_check` — Validate `config.json` and probe all configured CLI binaries (`--version` and Windows `.cmd` shim resolution).
 - `wrangle_reset_slot` — Validate `workdir` against `security.allowedRoots` and clear a project session slot so the next call starts from a fresh session.
 - `wrangle_worktree` — List, inspect diffs (`action: "diff"`), or safely clean up (`action: "cleanup"`) managed Git worktrees under `.agent-wrangler/worktrees/`.
-- `wrangle_job` — Start, inspect, collect, cancel, or list daemonless parallel async jobs (`action: "start" | "status" | "collect" | "cancel" | "list"`) backed by `.agent-wrangler/jobs/` and short-lived per-job detached wrappers (zero resident daemon).
+- `wrangle_job` — Start, inspect, collect, cancel, or list daemonless parallel async jobs (`action: "start" | "status" | "collect" | "cancel" | "list"`) backed by `.agent-wrangler/jobs/` and short-lived per-job detached wrappers (zero resident daemon), with full `taskId` / `fromSteps` DAG lineage support.
+- `wrangle_task` — Create, list, inspect, update, or close file-backed Markdown task workspaces under `.agent-wrangler/tasks/<taskId>/` (`BRIEF.md`, `HANDOFF.md`, `TIMELINE.md`, `steps/NNN-*.md`) so multi-agent, multi-step tasks hand off via structured `.md` files rather than bloated prompts.
 
 ## Full-Lifecycle Orchestration Workflow
 
@@ -39,9 +40,17 @@ Before deciding to delegate in a repository:
   - **Cross-file execution & targeted rework** (e.g., `execution` / `rework` sharing the `execution` slot, or `agy_exec` / `claude_exec` / `cursor_exec` / `qoder_exec` / `gemini_exec`): concrete multi-file implementation, refactoring, and review-driven fixes.
   - **Cross-model verification** (e.g., readonly `second_opinion`): independent sanity checks on high-risk architecture or security changes.
 
-### 2. Isolate & Dispatch (Synchronous vs Parallel Async)
+### 2. Isolate & Dispatch (Task Workspaces, Sync vs Parallel Async)
 
 External CLI agents cannot see your current host conversation history.
+
+- **Use `wrangle_task` for multi-step or cross-agent workflows**:
+  1. Call `wrangle_task(action="create", workdir=..., title=..., brief=...)` once to initialize `.agent-wrangler/tasks/<taskId>/` (`BRIEF.md`, `HANDOFF.md`, `TIMELINE.md`, `steps/`).
+  2. Pass `taskId` on every subsequent `wrangle_agent` or `wrangle_job(action="start")` call (`planning` -> `execution` -> `review` -> `rework`, or parallel async branches). `agent-wrangler` automatically persists each step to `steps/NNN-<role>-<tool>.md`, refreshes `HANDOFF.md` + `TIMELINE.md`, and injects a bounded read-only handoff envelope (`handoffMode: "excerpt"` by default, auto-downgrading to `"pointer"` on `argv` length pressure) with canonical absolute paths to `BRIEF.md`, `HANDOFF.md`, and parent step `.md` files.
+  3. Pass explicit `fromSteps: [2, 3]` to fan-in results from parallel branches, or `contextFiles: [...]` to attach extra read-only Markdown/code pointers within `security.allowedRoots`.
+  4. When resuming in a brand-new host chat, call `wrangle_task(action="get", workdir=..., taskId=...)` (or inspect `activeTasks` from `wrangle_list_roles(workdir)`) to pick up directly from `HANDOFF.md` and `TIMELINE.md`.
+  5. Close finished tasks with `wrangle_task(action="close", workdir=..., taskId=...)` (optionally export Markdown history via `agent-wrangler tasks export`).
+  - Keep single-step ad-hoc calls lightweight: omitting `taskId` continues writing standalone reports to `.agent-wrangler/reports/<id>.md`.
 
 - **Use `wrangle_agent` for single-step synchronous delegation**: Best when you need the worker result immediately before proceeding. Note that some MCP hosts enforce short default tool call timeouts (for example, OpenCode defaults to 30s unless configured higher); for multi-minute tasks such as large refactors or multi-file implementations, prefer `wrangle_job` async (`start` + `collect`) or ensure your host MCP timeout is raised (e.g., `600000` ms).
 - **Use `wrangle_job` for independent parallel tasks**:

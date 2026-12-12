@@ -2,9 +2,10 @@ import { randomBytes } from 'node:crypto'
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DEFAULT_METADATA_LOCK_STALE_MS, isPidAlive, withFileLock } from './file-lock.js'
-import { formatReportTimestamp } from './reports.js'
+import { REPORTS_DIR_NAME, formatReportTimestamp } from './reports.js'
 import { atomicRenameWithRetry, resolveStateDir, type ResolvedStateDir } from './session-store.js'
-import type { JobRecord, JobStatus } from './types.js'
+import type { HandoffMode, JobRecord, JobStatus } from './types.js'
+import { normalizePathForCompare } from './workdir.js'
 
 export const JOBS_DIR_NAME = 'jobs'
 export const QUEUED_STALE_RECONCILE_MS = 15_000
@@ -28,6 +29,10 @@ export interface JobPromptHandoff {
   resume?: boolean
   resetSession?: boolean
   keepWorktree?: boolean
+  taskId?: string
+  fromSteps?: number[]
+  contextFiles?: string[]
+  handoffMode?: HandoffMode
 }
 
 export interface ReconcileJobOptions {
@@ -39,6 +44,7 @@ export interface ReconcileJobOptions {
 export interface PruneJobsOptions {
   olderThanHours?: number
   allTerminal?: boolean
+  includeReports?: boolean
   nowMs?: number
   signal?: AbortSignal
 }
@@ -47,6 +53,7 @@ export interface PruneJobsResult {
   pruned: string[]
   kept: number
   skippedActive: number
+  prunedReports: string[]
 }
 
 export function isTerminalJobStatus(status: JobStatus): boolean {
@@ -231,11 +238,25 @@ export async function consumeJobPromptHandoff(
         typeof (parsed as Record<string, unknown>).prompt === 'string'
       ) {
         const obj = parsed as Record<string, unknown>
+        const handoffMode =
+          obj.handoffMode === 'excerpt' || obj.handoffMode === 'pointer' || obj.handoffMode === 'none'
+            ? obj.handoffMode
+            : undefined
+        const fromSteps = Array.isArray(obj.fromSteps)
+          ? obj.fromSteps.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+          : undefined
+        const contextFiles = Array.isArray(obj.contextFiles)
+          ? obj.contextFiles.filter((f): f is string => typeof f === 'string')
+          : undefined
         return {
           prompt: obj.prompt as string,
           ...(typeof obj.resume === 'boolean' ? { resume: obj.resume } : {}),
           ...(typeof obj.resetSession === 'boolean' ? { resetSession: obj.resetSession } : {}),
           ...(typeof obj.keepWorktree === 'boolean' ? { keepWorktree: obj.keepWorktree } : {}),
+          ...(typeof obj.taskId === 'string' ? { taskId: obj.taskId } : {}),
+          ...(fromSteps && fromSteps.length > 0 ? { fromSteps } : {}),
+          ...(contextFiles && contextFiles.length > 0 ? { contextFiles } : {}),
+          ...(handoffMode ? { handoffMode } : {}),
         }
       }
     } catch {
@@ -484,8 +505,10 @@ export async function pruneJobs(
   const thresholdMs = Math.max(0, olderThanHours) * 3_600_000
 
   const pruned: string[] = []
+  const prunedReports: string[] = []
   let kept = 0
   let skippedActive = 0
+  const reportsDir = path.resolve(stateDir.dirPath, REPORTS_DIR_NAME)
 
   for (const job of allJobs) {
     if (isActiveJobStatus(job.status)) {
@@ -513,10 +536,28 @@ export async function pruneJobs(
     await rm(getJobLogPath(stateDir.dirPath, job.jobId), { force: true }).catch(() => undefined)
     await rm(getJobPromptPath(stateDir.dirPath, job.jobId), { force: true }).catch(() => undefined)
     await rm(getJobCancelPath(stateDir.dirPath, job.jobId), { force: true }).catch(() => undefined)
+    if (options.includeReports && job.reportPath) {
+      const resolvedReport = path.resolve(job.reportPath)
+      const reportParent = path.dirname(resolvedReport)
+      const base = path.basename(resolvedReport)
+      if (
+        normalizePathForCompare(reportParent) === normalizePathForCompare(reportsDir) &&
+        !base.startsWith('.') &&
+        base.toLowerCase().endsWith('.md')
+      ) {
+        try {
+          await access(resolvedReport)
+          await rm(resolvedReport, { force: true })
+          prunedReports.push(base)
+        } catch {
+          // Already absent or inaccessible
+        }
+      }
+    }
     pruned.push(job.jobId)
   }
 
-  return { pruned, kept, skippedActive }
+  return { pruned, kept, skippedActive, prunedReports }
 }
 
 export interface JobMetricsSummary {

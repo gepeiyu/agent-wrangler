@@ -4,6 +4,10 @@ export type IsolationMode = 'none' | 'worktree'
 
 export type PromptVia = 'argv' | 'stdin'
 
+export type HandoffMode = 'excerpt' | 'pointer' | 'none'
+
+export type TaskStatus = 'open' | 'blocked' | 'completed' | 'archived'
+
 export interface Logger {
   info(message: string): void
   warn(message: string): void
@@ -54,6 +58,10 @@ export interface DefaultsConfig {
   maxWranglerMdChars?: number
   maxSummaryChars?: number
   jobRetentionHours?: number
+  reportRetentionHours?: number
+  defaultHandoffMode?: HandoffMode
+  maxHandoffChars?: number
+  taskRetentionHours?: number
 }
 
 export interface SecurityConfig {
@@ -78,6 +86,10 @@ export interface ResolvedDefaultsConfig {
   maxWranglerMdChars: number
   maxSummaryChars: number
   jobRetentionHours: number
+  reportRetentionHours: number
+  defaultHandoffMode: HandoffMode
+  maxHandoffChars: number
+  taskRetentionHours: number
 }
 
 export interface WranglerConfig {
@@ -123,16 +135,34 @@ export type ToolRunErrorKind = 'timeout' | 'aborted' | 'exit' | 'spawn' | 'arg_l
 
 export class ToolRunError extends Error {
   public readonly exitCode?: number | null
+  public readonly stdoutExcerpt?: string
+  public readonly stderrExcerpt?: string
+  public reportPath?: string
 
   constructor(
     public readonly kind: ToolRunErrorKind,
     message: string,
-    options?: { cause?: unknown; exitCode?: number | null },
+    options?: {
+      cause?: unknown
+      exitCode?: number | null
+      stdoutExcerpt?: string
+      stderrExcerpt?: string
+      reportPath?: string
+    },
   ) {
     super(message, options)
     this.name = 'ToolRunError'
     if (options && 'exitCode' in options) {
       this.exitCode = options.exitCode
+    }
+    if (options?.stdoutExcerpt !== undefined) {
+      this.stdoutExcerpt = options.stdoutExcerpt
+    }
+    if (options?.stderrExcerpt !== undefined) {
+      this.stderrExcerpt = options.stderrExcerpt
+    }
+    if (options?.reportPath !== undefined) {
+      this.reportPath = options.reportPath
     }
   }
 }
@@ -234,6 +264,11 @@ export interface WrangleOutput {
   verification?: VerificationSummary
   reportPath?: string
   wranglerMdInjected?: boolean
+  taskId?: string
+  taskStep?: number
+  parentSteps?: number[]
+  handoffInjected?: boolean
+  handoffDegradedToPointer?: boolean
 }
 
 export interface ProbeResult {
@@ -302,4 +337,73 @@ export interface JobRecord {
   verification?: VerificationSummary
   summary?: string
   error?: string
+  taskId?: string
+  taskStep?: number
+  parentSteps?: number[]
+}
+
+export type TaskStepStatus = 'succeeded' | 'failed' | 'timed_out' | 'cancelled'
+
+export interface TaskStepRecord {
+  step: number
+  parentSteps: number[]
+  timestamp: string
+  status: TaskStepStatus
+  role: string
+  tool: string
+  access: Access
+  sessionSlot: string
+  sessionId: string
+  reusedSession: boolean
+  resumeFallback: boolean
+  durationMs: number
+  isolation: IsolationMode
+  worktreeName?: string
+  branch?: string
+  changedFilesCount: number
+  untrackedFilesCount: number
+  commitsAhead?: number
+  diffStat: string
+  reportFile: string
+  reportPath: string
+  jobId?: string
+  handoffExcerpt: string
+  error?: string
+}
+
+export interface TaskNoteRecord {
+  timestamp: string
+  text: string
+  author?: string
+}
+
+export interface TaskRecord {
+  version: 1
+  taskId: string
+  title: string
+  status: TaskStatus
+  workdir: string
+  createdAt: string
+  updatedAt: string
+  closedAt?: string
+  nextStepNumber: number
+  steps: TaskStepRecord[]
+  notes: TaskNoteRecord[]
+  slotLastStep?: Record<string, number>
+}
+
+export interface TaskListItem {
+  taskId: string
+  title: string
+  status: TaskStatus
+  createdAt: string
+  updatedAt: string
+  closedAt?: string
+  stepCount: number
+  latestStep?: number
+  latestRole?: string
+  latestStatus?: TaskStepStatus
+  taskDir: string
+  handoffPath: string
+  timelinePath: string
 }

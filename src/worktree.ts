@@ -234,16 +234,29 @@ export function sanitizeSessionSlotForWorktree(sessionSlot: string): string {
 }
 
 async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<ParsedGitStatus> {
-  // Exclude .agent-wrangler via git pathspec first to avoid traversing nested worktrees
+  // Exclude .agent-wrangler via git pathspec first to avoid traversing nested worktrees.
+  // Pass `-c core.quotepath=false` so non-ASCII/Unicode filenames are preserved verbatim (REQ-HRD-02).
   const excluded = await runGit(
-    ['status', '--porcelain=v1', '-uall', '--', ':(top,exclude).agent-wrangler'],
+    [
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain=v1',
+      '-uall',
+      '--',
+      ':(top,exclude).agent-wrangler',
+    ],
     cwd,
     { signal },
   )
   if (excluded.code === 0) {
     return parseGitStatusPorcelain(excluded.stdout)
   }
-  const fallback = await runGit(['status', '--porcelain=v1', '-uall'], cwd, { signal })
+  const fallback = await runGit(
+    ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'],
+    cwd,
+    { signal },
+  )
   if (fallback.code !== 0) {
     return { entries: [], changedFilesCount: 0, untrackedFilesCount: 0, statusLines: [] }
   }
@@ -812,14 +825,22 @@ async function computeDiffStat(
   const commitsAhead = options?.commitsAhead ?? 0
   let diffRes: GitCommandResult
   if (commitsAhead > 0 && options?.baseSha) {
-    diffRes = await runGit(['diff', '--stat', options.baseSha], targetRoot, {
-      signal: options.signal,
-    })
+    diffRes = await runGit(
+      ['-c', 'core.quotepath=false', 'diff', '--stat', options.baseSha],
+      targetRoot,
+      {
+        signal: options.signal,
+      },
+    )
   } else {
     const hasHead = (await resolveCommitSha(targetRoot, 'HEAD', options?.signal)) !== null
     diffRes = hasHead
-      ? await runGit(['diff', '--stat', 'HEAD'], targetRoot, { signal: options?.signal })
-      : await runGit(['diff', '--stat', '--cached'], targetRoot, { signal: options?.signal })
+      ? await runGit(['-c', 'core.quotepath=false', 'diff', '--stat', 'HEAD'], targetRoot, {
+          signal: options?.signal,
+        })
+      : await runGit(['-c', 'core.quotepath=false', 'diff', '--stat', '--cached'], targetRoot, {
+          signal: options?.signal,
+        })
   }
 
   const parts: string[] = []
@@ -976,7 +997,9 @@ export async function diffWorktree(
   })
 
   const diffArgs =
-    commitsAhead > 0 && meta?.baseSha ? ['diff', meta.baseSha] : ['diff', 'HEAD']
+    commitsAhead > 0 && meta?.baseSha
+      ? ['-c', 'core.quotepath=false', 'diff', meta.baseSha]
+      : ['-c', 'core.quotepath=false', 'diff', 'HEAD']
   const patchRes = await runGit(diffArgs, canonicalPath, { signal: options?.signal })
   const rawPatch = patchRes.code === 0 ? patchRes.stdout : ''
   const bounded = boundText(rawPatch, maxDiffChars)

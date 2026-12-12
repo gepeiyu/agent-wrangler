@@ -205,6 +205,30 @@
           "minimum": 1,
           "default": 168,
           "description": "Default retention threshold in hours for pruning terminal async job records via 'agent-wrangler jobs prune'."
+        },
+        "reportRetentionHours": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 168,
+          "description": "Default retention threshold in hours for pruning Markdown worker reports via 'agent-wrangler reports prune'."
+        },
+        "defaultHandoffMode": {
+          "type": "string",
+          "enum": ["excerpt", "pointer", "none"],
+          "default": "excerpt",
+          "description": "Default task handoff injection mode ('excerpt', 'pointer', or 'none') for task-scoped delegations."
+        },
+        "maxHandoffChars": {
+          "type": "integer",
+          "minimum": 200,
+          "default": 3000,
+          "description": "Maximum character budget for inline task handoff excerpts (must be <= maxOutputChars)."
+        },
+        "taskRetentionHours": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 720,
+          "description": "Default retention threshold in hours for pruning closed task workspaces via 'agent-wrangler tasks prune'."
         }
       }
     },

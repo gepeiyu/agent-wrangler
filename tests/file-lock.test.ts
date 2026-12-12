@@ -6,10 +6,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
+  LOCKS_DIR_NAME,
+  SYNC_LEASE_PREFIX,
+  SYNC_LEASE_SUFFIX,
   acquireFileLock,
+  createSyncLease,
   getLockFilePath,
   isPidAlive,
+  listActiveSyncLeases,
   withFileLock,
+  withWorkdirSyncLease,
 } from '../src/file-lock.js'
 import { STATE_DIR_NAME, listSlots } from '../src/session-store.js'
 import { ToolRunError } from '../src/types.js'
@@ -252,5 +258,67 @@ describe('SPEC-003 Cross-Process File Locking (REQ-JOB-01 & Scenario JOB-D)', ()
     } finally {
       await holder.release()
     }
+  })
+
+  it('SPEC-006 REQ-HRD-04: reclaims dead-PID sync concurrency leases and aborts waiting sync lease without leaking files', async () => {
+    const stateDir = path.join(tmpRoot, 'sync-lease-state', STATE_DIR_NAME)
+    const locksDir = path.join(stateDir, LOCKS_DIR_NAME)
+    await mkdir(locksDir, { recursive: true })
+
+    // 1. Seed a stale lease owned by a guaranteed-dead PID
+    const deadPid = await getGuaranteedDeadPid()
+    const deadLeasePath = path.join(
+      locksDir,
+      `${SYNC_LEASE_PREFIX}${deadPid}-deadbeef${SYNC_LEASE_SUFFIX}`,
+    )
+    await writeFile(
+      deadLeasePath,
+      JSON.stringify({
+        pid: deadPid,
+        token: 'deadbeef',
+        createdAt: new Date().toISOString(),
+        role: 'execution',
+      }),
+      'utf8',
+    )
+
+    // listActiveSyncLeases reclaims the dead lease automatically
+    const afterDead = await listActiveSyncLeases(stateDir)
+    expect(afterDead).toEqual([])
+    await expect(access(deadLeasePath)).rejects.toThrow()
+
+    // 2. Hold an active lease (limit=1) and verify waiter aborts cleanly with zero lease leaks
+    const holder = await createSyncLease(stateDir, 'planning')
+    try {
+      const active = await listActiveSyncLeases(stateDir)
+      expect(active).toHaveLength(1)
+      expect(active[0]?.token).toBe(holder.token)
+
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(new Error('abort-waiter')), 120)
+      try {
+        await withWorkdirSyncLease(
+          stateDir,
+          1,
+          { role: 'execution', signal: ac.signal },
+          async () => 'should-not-run',
+        )
+        expect.unreachable('should abort while waiting for concurrency lease')
+      } catch (err) {
+        expect(err).toBeInstanceOf(ToolRunError)
+        expect((err as ToolRunError).kind).toBe('aborted')
+      } finally {
+        clearTimeout(timer)
+      }
+
+      // Only holder's lease remains; waiter leaked nothing
+      const activeAfterAbort = await listActiveSyncLeases(stateDir)
+      expect(activeAfterAbort).toHaveLength(1)
+      expect(activeAfterAbort[0]?.token).toBe(holder.token)
+    } finally {
+      await holder.release()
+    }
+
+    expect(await listActiveSyncLeases(stateDir)).toEqual([])
   })
 })

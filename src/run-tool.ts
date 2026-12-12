@@ -15,15 +15,28 @@ import {
 import { isIgnoredStatePath, parseGitStatusPorcelain } from './worktree.js'
 
 const execFileAsync = promisify(execFile)
+const MAX_DIAGNOSTIC_EXCERPT_CHARS = 8_000
+
+function boundDiagnosticExcerpt(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.length <= MAX_DIAGNOSTIC_EXCERPT_CHARS) return trimmed
+  const suffix = '\n...(truncated)'
+  return trimmed.slice(0, MAX_DIAGNOSTIC_EXCERPT_CHARS - suffix.length) + suffix
+}
 
 async function captureGitStatusMap(cwd: string): Promise<Map<string, string> | null> {
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1'], {
-      cwd,
-      timeout: 3000,
-      windowsHide: true,
-      shell: false,
-    })
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'],
+      {
+        cwd,
+        timeout: 3000,
+        windowsHide: true,
+        shell: false,
+      },
+    )
     const parsed = parseGitStatusPorcelain(stdout)
     const map = new Map<string, string>()
     for (const entry of parsed.entries) {
@@ -95,11 +108,19 @@ export async function runTool(
     })
 
     if (outcome.aborted) {
-      throw new ToolRunError('aborted', `[${cfg.name}] aborted by caller`)
+      throw new ToolRunError('aborted', `[${cfg.name}] aborted by caller`, {
+        exitCode: outcome.code,
+        stdoutExcerpt: boundDiagnosticExcerpt(outcome.stdout),
+        stderrExcerpt: boundDiagnosticExcerpt(outcome.stderr),
+      })
     }
     if (outcome.timedOut) {
       const limit = cfg.timeoutMs ?? defaults.timeoutMs
-      throw new ToolRunError('timeout', `[${cfg.name}] timed out after ${limit}ms`)
+      throw new ToolRunError('timeout', `[${cfg.name}] timed out after ${limit}ms`, {
+        exitCode: outcome.code,
+        stdoutExcerpt: boundDiagnosticExcerpt(outcome.stdout),
+        stderrExcerpt: boundDiagnosticExcerpt(outcome.stderr),
+      })
     }
     if (outcome.code !== 0) {
       if (resuming && looksLikeResumeFailure(cfg, outcome)) {
@@ -110,7 +131,11 @@ export async function runTool(
       throw new ToolRunError(
         'exit',
         `[${cfg.name}] exited with code ${outcome.code ?? 'null'}: ${detail}`,
-        { exitCode: outcome.code },
+        {
+          exitCode: outcome.code,
+          stdoutExcerpt: boundDiagnosticExcerpt(outcome.stdout),
+          stderrExcerpt: boundDiagnosticExcerpt(outcome.stderr),
+        },
       )
     }
 

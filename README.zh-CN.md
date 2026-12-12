@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![MCP](https://img.shields.io/badge/MCP-6%20stdio%20Tools-6366F1)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-7%20stdio%20Tools-6366F1)](https://modelcontextprotocol.io/)
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-SKILL.md-0EA5E9)](./skills/agent-wrangler/SKILL.md)
 
 [English](./README.md) | **简体中文**
@@ -21,11 +21,13 @@
 
 ---
 
+> **刚接触 Agent Wrangler？先看交互式新手入门教程**：通过 GitHub Pages 在线浏览 —— [**简体中文**](https://gepeiyu.github.io/agent-wrangler/tutorial.zh-CN.html) | [**English**](https://gepeiyu.github.io/agent-wrangler/tutorial.html)（克隆仓库后也可本地离线打开 [`docs/tutorial.zh-CN.html`](./docs/tutorial.zh-CN.html) / [`docs/tutorial.html`](./docs/tutorial.html)）。面向 `v0.6.0` 的零黑话单页教程，内置 3 张交互式图表、8 大宿主一键接入命令、体检输出样例、全链路任务交接口令与可勾选 5 分钟通关清单。
+
 ## 核心特性
 
 - **真正宿主平权（Host-Agnostic）**：同一套标准 stdio MCP Server（仅 1 个运行时依赖 `@modelcontextprotocol/sdk`）+ 通用 Skill 可平等接入 **Antigravity**、**Claude Code**、**Codex CLI**、**Cursor**、**Qoder**、**Gemini CLI**、**OpenCode** 或任意自定义 MCP 客户端。
 - **Git Worktree 隔离（绝不静默提交或合并）**：传入 `isolation: "worktree"` 在 `.agent-wrangler/worktrees/` 下按分支隔离写任务，默认绑定槽位以便 `execution` -> `rework` 无缝续接，结合 `git status` + `git diff --stat` 返回准确变更统计（含未跟踪文件与主工作区脏提醒）。
-- **Markdown 编排协议（`WRANGLER.md` + 全量报告）**：首次新建会话自动注入只读 `WRANGLER.md` 项目约定（续接会话不重复注入，绝不越权）；每次执行均将完整无截断输出原子写入 `.agent-wrangler/reports/<id>.md`，同时向主代理返回定长摘要以节省上下文 Token。
+- **Markdown 编排与全链路任务交接协议（`WRANGLER.md` + `tasks/`）**：首次新建会话自动注入只读 `WRANGLER.md` 项目约定并持久化完整输出；针对多步跨 Agent 协作，通过 `wrangle_task` 在 `.agent-wrangler/tasks/<taskId>/` 维护 `BRIEF.md`、自动更新的 `HANDOFF.md`、`TIMELINE.md` 与编号步骤 `steps/NNN-*.md`，以受控摘要 + 绝对路径指针（支持 `argv` 超长自动降级）接力，彻底摆脱纯 `prompt` 限制与历史不可追踪痛点。
 - **无守护进程并发异步任务**：通过 `wrangle_job` 或 `agent-wrangler run --async` 启动并发任务，依托跨进程文件锁（`.agent-wrangler/locks/`）与短生命周期每任务独立包装进程，支持按任务自动隔离 worktree（`job-<shortId>`）、状态巡检、等待收集与进程树取消，全程零常驻后台守护进程。
 - **交互式引导向导、逐 CLI 角色配置与写权限策略**：在交互式终端（TTY）下，`init`、首次 `setup <host>` 与 `configure` 默认提供零外部依赖的交互式配置向导（自动原子备份 `config.json.bak`），支持按 CLI 勾选启用、配置 `full`/`safe` 写策略及角色/槽位分工；传入 `--yes`、`--non-interactive`、`--presets` 或处于非 TTY 环境时自动保持全自动静默初始化，并配套可脚本化的 `agent-wrangler roles <list|add|edit|remove>` 子命令。
 - **零 Shell 注入与目录安全加固**：全部外部 CLI 与 `git` 调用均以 `shell: false` 启动（内置 Windows `.cmd` 垫片安全解析）；`workdir` 与 `WRANGLER.md` 均经 `realpath` 严格校验 `security.allowedRoots`。
@@ -139,12 +141,12 @@ agent-wrangler init --project --workdir C:\git\my-repo
 | 工具 / CLI | 可做宿主 | 可做执行器 | `full` 写策略（默认） | `safe` 写策略 | 合规与使用边界说明 |
 | --- | :---: | :---: | --- | --- | --- |
 | **Antigravity (`agy`)** | `setup agy` | `agy -p` | `--dangerously-skip-permissions` | `--mode accept-edits` | 通过受支持接口调用未修改官方 `agy` 无头模式作为工具/子代理；严禁抽离 OAuth 凭据直连、改造成纯模型代理或账号拼车。 |
-| **Codex CLI (`codex`)** | `setup codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | `--full-auto` | 只读角色使用 `--sandbox read-only`，通过 stdin 传 prompt、`--output-last-message` 抽结果。 |
+| **Codex CLI (`codex`)** | `setup codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | `--full-auto` | 只读角色使用 `-c sandbox_mode="read-only"`（同时兼容 `exec` 与 `exec resume`），通过 stdin 传 prompt、`--output-last-message` 抽结果。 |
 | **Claude Code (`claude`)** | `setup claude` | `claude -p` | `--dangerously-skip-permissions` | `--permission-mode acceptEdits` | 作为被调执行器时，**要求使用按量计费 API Key 或第三方兼容 API Key**，避免套用受限消费级订阅 OAuth。 |
 | **Cursor (`agent`)** | `setup cursor` | `agent -p --trust` | `--force` | `[]` | 宿主侧自动合并 `~/.cursor/mcp.json`（或 `.cursor/mcp.json`）并安装 `.cursor/skills/`；只读角色使用 `--mode plan`。 |
 | **Qoder (`qodercli` / IDE)** | `setup qoder` | `qodercli -p` | `--yolo` | `--permission-mode accept_edits` | 宿主侧支持 `qodercli mcp add` / Qoder IDE MCP JSON 与 `.qoder/skills/`；只读角色使用 `--permission-mode dont_ask`。 |
 | **Gemini CLI (`gemini`)** | `setup gemini` | `gemini -p` | `--approval-mode yolo` | `--approval-mode auto_edit` | 宿主侧自动合并 `~/.gemini/settings.json`（或 `.gemini/settings.json`）并安装 `.gemini/skills/`；只读角色使用 `--approval-mode plan`。 |
-| **OpenCode (`opencode`)** | `setup opencode` | 自定义 `tools[]` | — | — | 宿主侧自动合并 `~/.config/opencode/opencode.json`（或 `./opencode.json`），自动设置 `type: "local"`、600s MCP 超时与 `.agents/skills`（避免创建 `.opencode/` 触发插件安装）。 |
+| **OpenCode (`opencode`)** | `setup opencode` | `opencode run --format json` | `--auto` | `[]` | 已内置 Worker 预设（只读角色使用 `--agent plan`，stdin 传 prompt，解析 JSONL `sessionID`/`part.text`）；宿主侧自动合并 `~/.config/opencode/opencode.json`（或 `./opencode.json`），设置 `type: "local"`、600s 超时与 `.agents/skills`。 |
 | **其他 MCP Harness** | `setup generic` / `mcp-config` | 自定义 `tools[]` | 自定义 `accessArgs.write` | 自定义 `accessArgs.write` | 任何支持标准 stdio MCP 与 Agent Skills 的客户端（Cline、Windsurf 等）均可直接接入。 |
 
 初始化后可随时用 `policy` 命令一键切换单个或全部内置工具的写策略：
@@ -157,18 +159,19 @@ agent-wrangler policy all full
 
 ---
 
-## MCP 工具（共 6 个）与内置角色
+## MCP 工具（共 7 个）与内置角色
 
 ### MCP 工具一览
 
 | MCP 工具 | 用途 |
 | --- | --- |
-| `wrangle_agent` | 按配置角色同步调度外部 CLI，支持槽位续接、可选 `isolation: "worktree"`、首轮 `WRANGLER.md` 注入及全量 Markdown 报告落盘（`reportPath`）；描述与角色枚举随 `config.json` 热更新。 |
-| `wrangle_list_roles` | 返回当前配置路径、所有工具与角色定义、权限与默认参数；传 `workdir` 可查看已保存会话槽位及探测到的 `WRANGLER.md` 摘要（`projectConventions`）。 |
+| `wrangle_agent` | 按配置角色同步调度外部 CLI，支持槽位续接、可选 `isolation: "worktree"`、首轮 `WRANGLER.md` 注入、可选 `taskId`/`fromSteps`/`contextFiles` Markdown 交接及全量报告落盘（`reportPath`）；描述与角色枚举随 `config.json` 热更新。 |
+| `wrangle_list_roles` | 返回当前配置路径、所有工具与角色定义、权限与默认参数；传 `workdir` 可查看已保存会话槽位、`WRANGLER.md` 摘要（`projectConventions`）及进行中的任务（`activeTasks`）。 |
 | `wrangle_check` | 校验配置并对全部已配置 CLI 工具执行二进制探测（解析路径、Windows `.cmd` 垫片目标与 `--version`）。 |
 | `wrangle_reset_slot` | 经 `security.allowedRoots` 白名单校验后清空指定项目的某个会话槽位，使下次委派从全新会话开始。 |
 | `wrangle_worktree` | 列出、查看 diff（`action: "diff"`）或安全清理（`action: "cleanup"`）`.agent-wrangler/worktrees/` 下的隔离工作树，默认保护脏改动与未合并提交（需显式 `force: true` 才会强删）。 |
-| `wrangle_job` | 无守护进程并发异步任务工具（`action: "start" | "status" | "collect" | "cancel" | "list"`），支持按任务自动隔离 worktree（`job-<shortId>`）、跨进程锁与进程树终止。 |
+| `wrangle_job` | 无守护进程并发异步任务工具（`action: "start" | "status" | "collect" | "cancel" | "list"`），支持按任务自动隔离 worktree（`job-<shortId>`）、任务 DAG 交接（`taskId`/`fromSteps`）、跨进程锁与进程树终止。 |
+| `wrangle_task` | 管理基于本地 Markdown 的全链路任务工作区 `.agent-wrangler/tasks/<taskId>/`（`action: "create" | "list" | "get" | "update" | "close"`），自动维护 `BRIEF.md`、`HANDOFF.md`、`TIMELINE.md` 与编号步骤产物 `steps/*.md`。 |
 
 ### 内置角色与槽位映射
 
@@ -184,6 +187,7 @@ agent-wrangler policy all full
 | `cursor_exec` | `cursor` | `cursor_exec` | `write` | 仓库级检索与局部快速编码修改 |
 | `qoder_exec` | `qoder` | `qoder_exec` | `write` | 工程级上下文理解、多文件开发与重构 |
 | `gemini_exec` | `gemini` | `gemini_exec` | `write` | 长上下文代码分析、多文件修改与重构 |
+| `opencode_exec` | `opencode` | `opencode_exec` | `write` | 多模型代码修改、重构与排障（经 OpenCode CLI） |
 
 ---
 
@@ -202,24 +206,35 @@ agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--
 agent-wrangler roles remove <name>
 
 # 写策略、诊断与端到端探测
+agent-wrangler --version                                             # 打印当前 CLI 版本（无需 config.json）
 agent-wrangler policy <tool|all> <full|safe>                         # 随时切换单个或全部工具的写权限策略
-agent-wrangler check                                                 # 校验配置并探测本机 CLI 与版本
-agent-wrangler test <antigravity|codex|claude|cursor|qoder|gemini>   # 隔离 4 步新建 + 恢复记忆端到端测试
+agent-wrangler check [--json]                                        # 校验配置并探测本机 CLI 与版本
+agent-wrangler test <antigravity|codex|claude|cursor|qoder|gemini|opencode>  # 隔离 4 步新建 + 恢复记忆端到端测试
 agent-wrangler preview                                               # 预览主代理实际看到的 wrangle_agent 描述
 
 # 同步与异步执行
 agent-wrangler run --role execution --workdir C:\git\my-repo --prompt "Implement feature" --isolation worktree
 agent-wrangler run --role execution --workdir C:\git\my-repo --prompt "Parallel task" --isolation worktree --async
 
-# Worktree 与异步任务管理
-agent-wrangler worktree list --workdir C:\git\my-repo
+# 任务工作区与全链路 Markdown 交接
+agent-wrangler tasks create --workdir C:\git\my-repo --title "实现 OAuth 登录" --brief "目标与验收标准"
+agent-wrangler run --role planning --workdir C:\git\my-repo --task <taskId> --prompt "拆解实现方案"
+agent-wrangler run --role execution --workdir C:\git\my-repo --task <taskId> --isolation worktree --prompt "按方案实现"
+agent-wrangler tasks show <taskId> --workdir C:\git\my-repo [--timeline] [--step <n>] [--json]
+agent-wrangler tasks close <taskId> --workdir C:\git\my-repo [--status completed|archived]
+agent-wrangler tasks export <taskId> --workdir C:\git\my-repo --out C:\git\my-repo\docs\oauth-task
+agent-wrangler tasks prune --workdir C:\git\my-repo [--older-than <hours>] [--all-closed] [--json]
+
+# Worktree、报告与异步任务管理
+agent-wrangler worktree list --workdir C:\git\my-repo [--json]
 agent-wrangler worktree diff <name> --workdir C:\git\my-repo [--max-chars <n>]
 agent-wrangler worktree cleanup <name> --workdir C:\git\my-repo [--force] [--keep-branch]
-agent-wrangler jobs list --workdir C:\git\my-repo [--active|--terminal]
-agent-wrangler jobs show <jobId> --workdir C:\git\my-repo
+agent-wrangler jobs list --workdir C:\git\my-repo [--active|--terminal] [--json]
+agent-wrangler jobs show <jobId> --workdir C:\git\my-repo [--json]
 agent-wrangler jobs wait <jobId> --workdir C:\git\my-repo [--timeout-ms <n>]
 agent-wrangler jobs cancel <jobId> --workdir C:\git\my-repo
-agent-wrangler jobs prune --workdir C:\git\my-repo [--older-than <hours>] [--all-terminal]
+agent-wrangler jobs prune --workdir C:\git\my-repo [--older-than <hours>] [--all-terminal] [--include-reports]
+agent-wrangler reports prune --workdir C:\git\my-repo [--older-than <hours>] [--all] [--json]
 
 # 多宿主集成
 agent-wrangler mcp-config --format all                               # 导出 JSON / OpenCode JSON / Codex TOML / CLI 注册命令
@@ -238,7 +253,11 @@ agent-wrangler setup <agy|claude|codex|cursor|qoder|gemini|opencode|generic> --r
   - `maxWranglerMdChars`：整数 `>= 200`（默认 `4000`）
   - `maxSummaryChars`：整数 `>= 200` 且 `<= maxOutputChars`（默认 `4000`）
   - `jobRetentionHours`：整数 `>= 1`（默认 `168`）
-- **项目级状态目录**：统一存放在 `<repoRoot>/.agent-wrangler/`（非 Git 目录或父仓库不在白名单内时回退到 `<workdir>/.agent-wrangler/`），包含 `sessions.json`、`worktrees.json`、`locks/`、`reports/`、`jobs/` 与 `worktrees/`。
+  - `reportRetentionHours`：整数 `>= 1`（默认 `168`）
+  - `defaultHandoffMode`：`"excerpt" | "pointer" | "none"`（默认 `"excerpt"`）
+  - `maxHandoffChars`：整数 `>= 200` 且 `<= maxOutputChars`（默认 `3000`）
+  - `taskRetentionHours`：整数 `>= 1`（默认 `720`）
+- **项目级状态目录**：统一存放在 `<repoRoot>/.agent-wrangler/`（非 Git 目录或父仓库不在白名单内时回退到 `<workdir>/.agent-wrangler/`），包含 `sessions.json`、`worktrees.json`、`locks/`、`reports/`、`tasks/`、`jobs/` 与 `worktrees/`。
 - **安全边界**：`security.allowedRoots` 必填且对 `workdir` 与 `WRANGLER.md` 均执行 `realpath` 校验；全部外部 CLI 与 `git` 以 `shell: false` 启动；`WRANGLER.md` 仅为只读约定绝不能越权覆盖配置；严禁在 `prompt` 中写入 API Key、Token 或密码。
 - **开发校验**：
 
@@ -248,7 +267,7 @@ npm run build
 npm test
 ```
 
-更多说明见 [ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
+更多说明见 [交互式新手入门教程](https://gepeiyu.github.io/agent-wrangler/tutorial.zh-CN.html)、[ROADMAP.md](./ROADMAP.md)、[specs/README.md](./specs/README.md)、[CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## License
 

@@ -4,7 +4,32 @@ All notable changes to `agent-wrangler` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-12
+
+### Added
+- **File-Backed Task Workspace & Full-Chain Markdown Handoff Protocol (`SPEC-007`)**:
+  - Added per-task Markdown workspaces under `<stateDir>/tasks/<taskId>/` (`src/task-store.ts`) maintaining `task.json` (cross-process locked atomic ledger), `BRIEF.md`, auto-regenerated `HANDOFF.md` (rolling baton with deterministic `## Handoff` extraction and bounded fallback), `TIMELINE.md` (chronological DAG audit log), and numbered immutable `steps/NNN-<role>-<tool>.md` artifacts (`REQ-TSK-01` ~ `REQ-TSK-04`).
+  - Added secure Markdown handoff envelope injection (`src/handoff.ts`) supporting `excerpt` (default bounded inline summary + canonical absolute paths), `pointer` (paths only), and `none`, with `realpath`-validated `contextFiles` (`INV-02`), read-only prose boundaries (`INV-04`), resumed-slot delta deduplication, unknown-`taskId` typo guard (with explicit `taskTitle` auto-create), and automatic `argv`-safe downgrade from `excerpt` to `pointer` (`REQ-TSK-05`).
+  - Integrated lock-safe task DAG lineage across both synchronous `executeWrangle` and daemonless parallel async `wrangle_job` (`startJob` snapshots `parentSteps` so parallel worktree branches fork from the same upstream step and fan-in via `fromSteps`, while failed/timed-out/cancelled steps also persist cleanly to `steps/` and `TIMELINE.md`) (`REQ-TSK-06`).
+  - Added focused 7th MCP tool `wrangle_task` (`action: "create" | "list" | "get" | "update" | "close"`), extended `wrangle_agent` and `wrangle_job(start)` with `taskId` / `taskTitle` / `fromSteps` / `contextFiles` / `handoffMode`, surfaced `activeTasks` on `wrangle_list_roles(workdir)`, and added full CLI parity via `agent-wrangler tasks <create|list|show|note|close|prune|export>` and `run --task / --task-title / --from-step / --context-file / --handoff` (`REQ-TSK-07`).
+  - Added backward-compatible `defaults.defaultHandoffMode` (default `"excerpt"`), `defaults.maxHandoffChars` (default `3000`), and `defaults.taskRetentionHours` (default `720`) to `config.schema.json` and `src/config.ts`, upgraded `skills/agent-wrangler/SKILL.md`, synced bilingual READMEs, and published interactive beginner tutorials (`docs/tutorial.html` & `docs/tutorial.zh-CN.html`) (`REQ-TSK-08`).
+
+## [0.5.2] - 2026-12-12
+
+### Added
+- **Sandbox-Audited Hardening, Reliability, `opencode` Worker Preset & CLI Observability (`SPEC-006`)**:
+  - Added built-in **`opencode`** worker preset (`opencode run --format json`, `-s {{sessionId}}`, stdin prompts, JSONL `sessionID` / `part.text`, `full: ['--auto']`, `safe: []`, `readonly: ['--agent', 'plan']`), default `opencode_exec` role, bidirectional `hostToPresetName('opencode')` exclusion, `--auto` dangerous-flag validation warning, configurable `PROBE_TIMEOUT_MS` (default raised from `5000ms` to `10000ms`, overridable via `AGENT_WRANGLER_PROBE_TIMEOUT_MS` or options), and PATH auto-detection onboarding clarity note (`REQ-HRD-01`).
+  - Persisted diagnostic Markdown reports on failed, timed-out, and cancelled runs for both synchronous `executeWrangle` and daemonless async jobs (`runDetachedJob` / `cancelJob`) with bounded stderr/stdout excerpts, exit code, and partial worktree verification metadata — without ever writing raw user prompts (`REQ-HRD-03`).
+  - Added optional `defaults.reportRetentionHours` (default `168`, `config.schema.json` synced), `pruneReports()`, `agent-wrangler reports prune --workdir <dir> [--older-than <hours>] [--all] [--json]`, and `--include-reports` on `agent-wrangler jobs prune` (`REQ-HRD-07`).
+  - Added top-level `agent-wrangler --version` / `-V` (works without `config.json`) and machine-readable `--json` output parity across `check`, `worktree list`, `jobs list`, `jobs show`, and `reports prune` (`REQ-HRD-08`).
+
+### Fixed
+- **Unicode / Non-ASCII Git Path Fidelity (`REQ-HRD-02`)**: Internal `git status` and `git diff` calls now pass `-c core.quotepath=false` (with `shell: false`), preventing octal escaping of CJK/Unicode filenames in `readonlyViolations`, `diffStat`, and `worktree diff`.
+- **Unified Cross-Process Sync + Async Concurrency Accounting (`REQ-HRD-04`)**: Introduced daemonless PID-checked synchronous execution leases (`.agent-wrangler/locks/active-sync-<pid>-<token>.lease`) with automatic dead-PID reclamation so synchronous `run` and asynchronous `run --async` share one cross-process `defaults.maxConcurrentPerWorkdir` limit.
+- **Codex Preset Resume Access-Policy Parity (`REQ-HRD-05`)**: Added `{{accessArgs}}` to `TOOL_PRESETS.codex.resumeTemplate` and switched `codex.accessArgs.readonly` to `-c sandbox_mode="read-only"` (compatible with both `codex exec` and `codex exec resume`), while remaining 100% backward compatible with existing user `config.json` files.
+- **Race-Free MCP Hot-Reload (`REQ-HRD-06`)**: Upgraded `agent-wrangler-mcp` config cache invalidation from `mtimeMs`-only to composite stat fingerprinting (`mtimeMs + size + ino + ctimeMs` via `getConfigFingerprint`), eliminating same-tick reload blind spots while keeping strictly 6 MCP tools (`INV-06`).
+
+## [0.5.1] - 2026-12-10
 
 ### Added
 - **Interactive Onboarding Wizard, Per-CLI Role Configuration & `roles` CLI (`SPEC-005`)**:

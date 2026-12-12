@@ -173,7 +173,7 @@ afterAll(async () => {
 })
 
 describe('Universal stdio MCP Server (dist/mcp.js)', () => {
-  it('exposes exactly 6 tools (INV-06), matches buildWrangleDescription byte-for-byte, handles execution->rework reuse, list/check/reset, and hot reload', async () => {
+  it('exposes exactly 7 tools (INV-06 v0.6.0), matches buildWrangleDescription byte-for-byte, handles execution->rework reuse, list/check/reset, and hot reload', async () => {
     const cfgPath = path.join(tmpRoot, 'config.json')
     const rawCfg = makeMockConfig([workProject])
     await writeFile(cfgPath, JSON.stringify(rawCfg, null, 2), 'utf8')
@@ -181,7 +181,7 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
 
     const { client, close } = await connectMcpClient(cfgPath)
     try {
-      // 1. listTools returns exactly 6 tools (INV-06 / v0.4.4) with exact description, role enum, and isolation schema
+      // 1. listTools returns exactly 7 tools (INV-06 / v0.6.0) with exact description, role enum, isolation, and task handoff schema
       const listed = await client.listTools()
       const names = listed.tools.map((t) => t.name)
       expect(names).toEqual([
@@ -191,8 +191,9 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
         'wrangle_reset_slot',
         'wrangle_worktree',
         'wrangle_job',
+        'wrangle_task',
       ])
-      expect(listed.tools).toHaveLength(6)
+      expect(listed.tools).toHaveLength(7)
 
       const wrangleTool = listed.tools.find((t) => t.name === 'wrangle_agent')!
       expect(wrangleTool.description).toBe(buildWrangleDescription(validatedCfg))
@@ -823,4 +824,183 @@ describe('Universal stdio MCP Server (dist/mcp.js)', () => {
       await close()
     }
   }, 40_000)
+
+  it('SPEC-006 Scenario HRD-F (REQ-HRD-06 & INV-06): hot-reloads config changes occurring within the exact same mtimeMs tick while keeping strictly 7 tools', async () => {
+    const cfgPath = path.join(tmpRoot, 'same-tick-mcp-config.json')
+    const baseCfg = makeMockConfig([workProject])
+    await writeFile(cfgPath, JSON.stringify(baseCfg, null, 2), 'utf8')
+    const fixedTime = new Date(Date.now() - 8_000)
+    await utimes(cfgPath, fixedTime, fixedTime)
+
+    const { client, close } = await connectMcpClient(cfgPath)
+    try {
+      const before = await client.listTools()
+      expect(before.tools).toHaveLength(7)
+      const beforeRoles =
+        (
+          before.tools.find((t) => t.name === 'wrangle_agent')?.inputSchema?.properties as Record<
+            string,
+            { enum?: string[] }
+          >
+        )?.role?.enum ?? []
+      expect(beforeRoles).not.toContain('same_tick_role')
+
+      // Mutate config content (new role -> different file size) and force identical mtimeMs
+      const mutated = structuredClone(baseCfg)
+      mutated.roles.push({
+        name: 'same_tick_role',
+        tool: 'claude-mock',
+        sessionSlot: 'same_tick_slot',
+        access: 'readonly',
+        description: 'Use for: same mtime tick reload check. Avoid: writes. Precondition: none. Output: text.',
+      })
+      await writeFile(cfgPath, JSON.stringify(mutated, null, 2), 'utf8')
+      await utimes(cfgPath, fixedTime, fixedTime)
+
+      const after = await client.listTools()
+      expect(after.tools).toHaveLength(7)
+      const afterRoles =
+        (
+          after.tools.find((t) => t.name === 'wrangle_agent')?.inputSchema?.properties as Record<
+            string,
+            { enum?: string[] }
+          >
+        )?.role?.enum ?? []
+      expect(afterRoles).toContain('same_tick_role')
+    } finally {
+      await close()
+    }
+  }, 20_000)
+
+  it('SPEC-007: wrangle_task covers create/list/get/update/close and integrates with wrangle_agent and wrangle_list_roles(workdir)', async () => {
+    const taskProj = path.join(tmpRoot, 'mcp-task-proj')
+    await mkdir(taskProj, { recursive: true })
+    const cfgPath = path.join(tmpRoot, 'mcp-task-config.json')
+    await writeFile(cfgPath, JSON.stringify(makeMockConfig([taskProj]), null, 2), 'utf8')
+
+    const { client, close } = await connectMcpClient(cfgPath)
+    try {
+      // 1. Create task via wrangle_task
+      const created = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'create',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          title: 'MCP Handoff Demo',
+          brief: 'Deliver feature via multi-agent Markdown handoff.',
+        },
+      })
+      expect(created.isError).toBeFalsy()
+      const createdData = created.structuredContent as {
+        task: { taskId: string; status: string }
+        handoffPath: string
+      }
+      expect(createdData.task.taskId).toBe('mcp-handoff-demo')
+      expect(createdData.task.status).toBe('open')
+
+      // 2. wrangle_list_roles(workdir) surfaces activeTasks
+      const rolesRes = await client.callTool({
+        name: 'wrangle_list_roles',
+        arguments: { workdir: taskProj },
+      })
+      const rolesData = rolesRes.structuredContent as {
+        activeTasks?: Array<{ taskId: string; title: string }>
+      }
+      expect(rolesData.activeTasks?.some((t) => t.taskId === 'mcp-handoff-demo')).toBe(true)
+
+      // 3. Dispatch two steps under taskId via wrangle_agent
+      const step1 = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'second_opinion',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          prompt: 'Review initial architecture',
+        },
+      })
+      expect(step1.isError).toBeFalsy()
+      expect((step1.content as Array<{ text: string }>)[0]!.text).toContain('task=mcp-handoff-demo#1')
+
+      const step2 = await client.callTool({
+        name: 'wrangle_agent',
+        arguments: {
+          role: 'execution',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          prompt: 'Implement approved changes',
+        },
+      })
+      expect(step2.isError).toBeFalsy()
+      expect((step2.content as Array<{ text: string }>)[0]!.text).toContain('task=mcp-handoff-demo#2')
+
+      // 4. Update note & inspect via get (including timeline & step 2)
+      const updated = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'update',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          note: 'QA verified',
+        },
+      })
+      expect(updated.isError).toBeFalsy()
+
+      const got = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'get',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          includeTimeline: true,
+          step: 2,
+        },
+      })
+      expect(got.isError).toBeFalsy()
+      const gotData = got.structuredContent as {
+        task: { steps: unknown[]; notes: unknown[] }
+        timeline: string
+        stepContent: string
+      }
+      expect(gotData.task.steps).toHaveLength(2)
+      expect(gotData.task.notes).toHaveLength(1)
+      expect(gotData.timeline).toContain('QA verified')
+      expect(gotData.stepContent).toContain('taskId: "mcp-handoff-demo"')
+
+      // 5. Close & verify list filter + unknown argument guard
+      const closed = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'close',
+          workdir: taskProj,
+          taskId: 'mcp-handoff-demo',
+          status: 'completed',
+        },
+      })
+      expect(closed.isError).toBeFalsy()
+
+      const listed = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'list',
+          workdir: taskProj,
+          statusFilter: 'completed',
+        },
+      })
+      const listedData = listed.structuredContent as { tasks: Array<{ taskId: string }> }
+      expect(listedData.tasks.map((t) => t.taskId)).toEqual(['mcp-handoff-demo'])
+
+      const badArg = await client.callTool({
+        name: 'wrangle_task',
+        arguments: {
+          action: 'list',
+          workdir: taskProj,
+          bogus: true,
+        },
+      })
+      expect(badArg.isError).toBe(true)
+    } finally {
+      await close()
+    }
+  }, 30_000)
 })

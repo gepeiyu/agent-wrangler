@@ -17,14 +17,43 @@ import { resolveExecutable, spawnCli } from './process.js'
 import { runTool } from './run-tool.js'
 
 const execFileAsync = promisify(execFile)
-const PROBE_TIMEOUT_MS = 5000
+export const PROBE_TIMEOUT_MS = 10_000
+export const MIN_PROBE_TIMEOUT_MS = 1_000
+export const MAX_PROBE_TIMEOUT_MS = 120_000
+const MIN_EXPLICIT_PROBE_TIMEOUT_MS = 100
+
+export interface ProbeToolOptions {
+  timeoutMs?: number
+}
+
+export function resolveProbeTimeoutMs(
+  overrideMs?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return Math.min(
+      MAX_PROBE_TIMEOUT_MS,
+      Math.max(MIN_EXPLICIT_PROBE_TIMEOUT_MS, Math.trunc(overrideMs)),
+    )
+  }
+  const rawEnv = env.AGENT_WRANGLER_PROBE_TIMEOUT_MS?.trim()
+  if (rawEnv && /^\d+$/.test(rawEnv)) {
+    const parsed = Number.parseInt(rawEnv, 10)
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(MIN_PROBE_TIMEOUT_MS, parsed))
+    }
+  }
+  return PROBE_TIMEOUT_MS
+}
 
 export async function probeToolBinary(
   tool: Pick<ToolConfig, 'name' | 'command' | 'env'>,
   signal?: AbortSignal,
+  options?: ProbeToolOptions,
 ): Promise<ProbeResult> {
   const t0 = Date.now()
   const env = tool.env ? { ...process.env, ...tool.env } : process.env
+  const timeoutMs = resolveProbeTimeoutMs(options?.timeoutMs, env)
   try {
     const resolved = await resolveExecutable(tool.command, env)
     const outcome = await spawnCli({
@@ -33,7 +62,7 @@ export async function probeToolBinary(
       args: ['--version'],
       cwd: process.cwd(),
       env,
-      timeoutMs: PROBE_TIMEOUT_MS,
+      timeoutMs,
       signal,
     })
 
@@ -57,7 +86,7 @@ export async function probeToolBinary(
         command: tool.command,
         resolvedPath: resolved.originalPath,
         viaNodeScript: resolved.viaNodeScript,
-        error: `--version timed out after ${PROBE_TIMEOUT_MS}ms`,
+        error: `--version timed out after ${timeoutMs}ms`,
         durationMs: Date.now() - t0,
       }
     }

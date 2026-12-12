@@ -139,6 +139,29 @@ Add a zero-dependency interactive setup wizard and scriptable role management wi
 - [x] Add pure role helpers (`src/roles.ts`) and scriptable `agent-wrangler roles <list|add|edit|remove>` subcommands with `--json`, 4-part description flags, slot conflict checks, and last-role guard (`REQ-CFG-05`)
 - [x] Add conversational role-configuration protocol to `skills/agent-wrangler/SKILL.md` and sync bilingual docs & `CHANGELOG.md` (`REQ-CFG-06`)
 
+### `v0.5.2` — Sandbox-Audited Hardening, Reliability, `opencode` Worker Preset & CLI Observability
+
+Close the 8 reliability, cross-platform, and usability gaps (`G1`–`G8`) identified by the black-box sandbox audit (`SPEC-006`) while strictly preserving `INV-01` ~ `INV-07`.
+
+- [x] Add built-in `opencode` worker preset (`opencode run --format json`), configurable `PROBE_TIMEOUT_MS` headroom, and clearer PATH auto-detection onboarding hints (`REQ-HRD-01`)
+- [x] Enforce `-c core.quotepath=false` on internal `git status` / `git diff` calls for readable Unicode/CJK filenames in diffs and readonly violation alerts (`REQ-HRD-02`)
+- [x] Persist diagnostic Markdown reports on failed, timed-out, and cancelled runs (sync + async) without leaking raw prompts (`REQ-HRD-03`)
+- [x] Unify cross-process synchronous and asynchronous `maxConcurrentPerWorkdir` enforcement via daemonless PID-checked lease files (`REQ-HRD-04`)
+- [x] Align `codex` preset `resumeTemplate` with `{{accessArgs}}` using create+resume-compatible flags (`REQ-HRD-05`)
+- [x] Upgrade MCP hot-reload cache from `mtimeMs`-only to composite stat fingerprinting (`mtimeMs + size + ino + ctimeMs`) (`REQ-HRD-06`)
+- [x] Add optional `defaults.reportRetentionHours` and `agent-wrangler reports prune` (`REQ-HRD-07`)
+- [x] Add top-level `--version` / `-V` and machine-readable `--json` output parity across `check`, `worktree list`, and `jobs list/show` (`REQ-HRD-08`)
+
+### `v0.6.0` — File-Backed Task Workspace & Full-Chain Markdown Handoff Protocol
+
+Replace prompt-only cross-agent handoffs with durable, lock-safe per-task Markdown workspaces and full execution lineage (`SPEC-007`).
+
+- [x] Introduce `.agent-wrangler/tasks/<taskId>/` workspaces (`BRIEF.md`, auto-updated `HANDOFF.md`, `TIMELINE.md`, `steps/NNN-*.md`, `task.json`) with deterministic `## Handoff` extraction and DAG leaf tracking (`REQ-TSK-01` ~ `REQ-TSK-04`)
+- [x] Implement bounded read-only Markdown handoff envelopes (`excerpt` / `pointer` / `none`) with `realpath`-validated `contextFiles`, resumed-slot delta deduplication, unknown-`taskId` guard, and automatic `argv`-safe downgrade (`REQ-TSK-05`)
+- [x] Integrate lock-safe task step persistence across sync `executeWrangle` and parallel async `wrangle_job` fork/join branches, including failure/timeout/cancel diagnostics (`REQ-TSK-06`)
+- [x] Expose 7th MCP tool `wrangle_task` (`create/list/get/update/close`), extend `wrangle_agent` / `wrangle_job` / `wrangle_list_roles`, and add CLI parity (`agent-wrangler tasks ...` and `run --task ...`) (`REQ-TSK-07`)
+- [x] Add backward-compatible config defaults (`defaultHandoffMode`, `maxHandoffChars`, `taskRetentionHours`), upgrade `SKILL.md` SOP, and refresh bilingual READMEs & interactive tutorials (`REQ-TSK-08`)
+
 ---
 
 ## Contributing & Changelog

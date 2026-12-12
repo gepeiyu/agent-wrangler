@@ -18,6 +18,7 @@ export const ALL_PRESET_NAMES = [
   'cursor',
   'qoder',
   'gemini',
+  'opencode',
 ] as const
 export type PresetName = (typeof ALL_PRESET_NAMES)[number]
 
@@ -51,6 +52,10 @@ export const WRITE_POLICY_ARGS: Record<PresetName, Record<WritePolicy, string[]>
   gemini: {
     full: ['--approval-mode', 'yolo'],
     safe: ['--approval-mode', 'auto_edit'],
+  },
+  opencode: {
+    full: ['--auto'],
+    safe: [],
   },
 }
 
@@ -105,12 +110,13 @@ export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
       'resume',
       '{{sessionId}}',
       '--json',
+      '{{accessArgs}}',
       '--output-last-message',
       '{{outputFile}}',
       '-',
     ],
     accessArgs: {
-      readonly: ['--sandbox', 'read-only'],
+      readonly: ['-c', 'sandbox_mode="read-only"'],
       write: [...WRITE_POLICY_ARGS.codex.full],
     },
     result: { from: 'file' },
@@ -206,6 +212,21 @@ export const TOOL_PRESETS: Record<PresetName, ToolConfig> = {
     result: { from: 'json', path: 'response' },
     sessionIdPath: 'session_id',
   },
+  opencode: {
+    name: 'opencode',
+    description: 'Multi-model code editing, analysis, and planning via OpenCode CLI',
+    command: 'opencode',
+    promptVia: 'stdin',
+    createTemplate: ['run', '--format', 'json', '{{accessArgs}}'],
+    resumeTemplate: ['run', '--format', 'json', '-s', '{{sessionId}}', '{{accessArgs}}'],
+    accessArgs: {
+      readonly: ['--agent', 'plan'],
+      write: [...WRITE_POLICY_ARGS.opencode.full],
+    },
+    result: { from: 'json', path: 'part.text' },
+    sessionIdPath: 'sessionID',
+    sessionIdRegex: '"sessionID"\\s*:\\s*"([^"]+)"',
+  },
 }
 
 export const DEFAULT_ROLES: RoleConfig[] = [
@@ -289,6 +310,14 @@ export const DEFAULT_ROLES: RoleConfig[] = [
     description:
       'Use for: long-context code analysis, multi-file edits, and refactoring via Gemini CLI. Avoid: trivial edits or Q&A. Precondition: clear goal. Output: edits and summary.',
   },
+  {
+    name: 'opencode_exec',
+    tool: 'opencode',
+    sessionSlot: 'opencode_exec',
+    access: 'write',
+    description:
+      'Use for: multi-model code editing, refactoring, and debugging via OpenCode CLI. Avoid: trivial edits or Q&A. Precondition: clear goal. Output: edits and summary.',
+  },
 ]
 
 export function isPresetName(name: string): name is PresetName {
@@ -300,6 +329,7 @@ export function normalizePresetName(raw: string): string {
   if (lower === 'agy') return 'antigravity'
   if (lower === 'qodercli') return 'qoder'
   if (lower === 'gemini-cli' || lower === 'geminicli') return 'gemini'
+  if (lower === 'open-code') return 'opencode'
   return lower
 }
 
@@ -341,6 +371,7 @@ export function hostToPresetName(host?: HostTarget): PresetName | undefined {
     case 'gemini':
       return 'gemini'
     case 'opencode':
+      return 'opencode'
     case 'generic':
     case undefined:
       return undefined

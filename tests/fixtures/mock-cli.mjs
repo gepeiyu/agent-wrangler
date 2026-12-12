@@ -109,7 +109,9 @@ if (resumeId) {
 
 if (writeFileName) {
   if (access === 'write' || forceWrite) {
-    await writeFile(path.join(process.cwd(), writeFileName), `written:${prompt}\n`, 'utf8')
+    const targetPath = path.join(process.cwd(), writeFileName)
+    await mkdir(path.dirname(targetPath), { recursive: true })
+    await writeFile(targetPath, `written:${prompt}\n`, 'utf8')
   }
 }
 

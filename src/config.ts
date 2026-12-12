@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { atomicRenameWithRetry } from './session-store.js'
 import type {
   Access,
+  HandoffMode,
   IsolationMode,
   RawWranglerConfig,
   RoleConfig,
@@ -17,7 +18,7 @@ import { ALLOWED_PLACEHOLDERS, findPlaceholders } from './utils.js'
 import { canonicalizeExistingDir } from './workdir.js'
 
 const DANGEROUS_FLAG_RE =
-  /^(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--force|--yolo|--no-sandbox|--approval-mode=yolo)$/i
+  /^(--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--force|--yolo|--auto|--no-sandbox|--approval-mode=yolo)$/i
 
 const ROOT_ALLOWED_KEYS = new Set(['$schema', 'tools', 'roles', 'defaults', 'security'])
 const TOOL_ALLOWED_KEYS = new Set([
@@ -48,6 +49,10 @@ const DEFAULTS_ALLOWED_KEYS = new Set([
   'maxWranglerMdChars',
   'maxSummaryChars',
   'jobRetentionHours',
+  'reportRetentionHours',
+  'defaultHandoffMode',
+  'maxHandoffChars',
+  'taskRetentionHours',
 ])
 const SECURITY_ALLOWED_KEYS = new Set(['allowedRoots'])
 
@@ -91,6 +96,11 @@ const MIN_WRANGLER_MD_CHARS = 200
 const DEFAULT_MAX_SUMMARY_CHARS = 4_000
 const MIN_SUMMARY_CHARS = 200
 const DEFAULT_JOB_RETENTION_HOURS = 168
+const DEFAULT_REPORT_RETENTION_HOURS = 168
+const DEFAULT_HANDOFF_MODE: HandoffMode = 'excerpt'
+const DEFAULT_MAX_HANDOFF_CHARS = 3_000
+const MIN_HANDOFF_CHARS = 200
+const DEFAULT_TASK_RETENTION_HOURS = 720
 
 export class ConfigValidationError extends Error {
   constructor(
@@ -131,6 +141,18 @@ export async function getConfigMtimeMs(configPath: string): Promise<number | nul
   try {
     const info = await stat(configPath)
     return info.mtimeMs
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null
+    }
+    throw err
+  }
+}
+
+export async function getConfigFingerprint(configPath: string): Promise<string | null> {
+  try {
+    const info = await stat(configPath)
+    return `${info.mtimeMs}:${info.size}:${info.ino}:${info.ctimeMs}`
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return null
@@ -639,6 +661,10 @@ export async function validateConfig(
   let maxWranglerMdChars = DEFAULT_MAX_WRANGLER_MD_CHARS
   let maxSummaryChars = DEFAULT_MAX_SUMMARY_CHARS
   let jobRetentionHours = DEFAULT_JOB_RETENTION_HOURS
+  let reportRetentionHours = DEFAULT_REPORT_RETENTION_HOURS
+  let defaultHandoffMode: HandoffMode = DEFAULT_HANDOFF_MODE
+  let maxHandoffChars = DEFAULT_MAX_HANDOFF_CHARS
+  let taskRetentionHours = DEFAULT_TASK_RETENTION_HOURS
   let hasValidMaxOutputChars = false
 
   if (!isPlainObject(raw.defaults)) {
@@ -742,6 +768,64 @@ export async function validateConfig(
         jobRetentionHours = raw.defaults.jobRetentionHours
       }
     }
+
+    if (raw.defaults.reportRetentionHours !== undefined) {
+      if (!isPositiveInt(raw.defaults.reportRetentionHours)) {
+        issues.push({
+          path: 'defaults.reportRetentionHours',
+          message: 'Must be an integer >= 1 if provided',
+        })
+      } else {
+        reportRetentionHours = raw.defaults.reportRetentionHours
+      }
+    }
+
+    if (raw.defaults.defaultHandoffMode !== undefined) {
+      if (
+        raw.defaults.defaultHandoffMode !== 'excerpt' &&
+        raw.defaults.defaultHandoffMode !== 'pointer' &&
+        raw.defaults.defaultHandoffMode !== 'none'
+      ) {
+        issues.push({
+          path: 'defaults.defaultHandoffMode',
+          message: 'Must be "excerpt", "pointer", or "none" if provided',
+        })
+      } else {
+        defaultHandoffMode = raw.defaults.defaultHandoffMode
+      }
+    }
+
+    if (raw.defaults.maxHandoffChars !== undefined) {
+      if (
+        !isPositiveInt(raw.defaults.maxHandoffChars) ||
+        raw.defaults.maxHandoffChars < MIN_HANDOFF_CHARS
+      ) {
+        issues.push({
+          path: 'defaults.maxHandoffChars',
+          message: `Must be an integer >= ${MIN_HANDOFF_CHARS} if provided`,
+        })
+      } else if (hasValidMaxOutputChars && raw.defaults.maxHandoffChars > maxOutputChars) {
+        issues.push({
+          path: 'defaults.maxHandoffChars',
+          message: `Must be <= defaults.maxOutputChars (${maxOutputChars})`,
+        })
+      } else {
+        maxHandoffChars = raw.defaults.maxHandoffChars
+      }
+    } else if (hasValidMaxOutputChars) {
+      maxHandoffChars = Math.min(DEFAULT_MAX_HANDOFF_CHARS, maxOutputChars)
+    }
+
+    if (raw.defaults.taskRetentionHours !== undefined) {
+      if (!isPositiveInt(raw.defaults.taskRetentionHours)) {
+        issues.push({
+          path: 'defaults.taskRetentionHours',
+          message: 'Must be an integer >= 1 if provided',
+        })
+      } else {
+        taskRetentionHours = raw.defaults.taskRetentionHours
+      }
+    }
   }
 
   // ── security ──
@@ -804,6 +888,10 @@ export async function validateConfig(
         maxWranglerMdChars,
         maxSummaryChars,
         jobRetentionHours,
+        reportRetentionHours,
+        defaultHandoffMode,
+        maxHandoffChars,
+        taskRetentionHours,
       },
       security: {
         allowedRoots,

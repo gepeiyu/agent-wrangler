@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { REPORTS_DIR_NAME } from './reports.js'
 import { STATE_DIR_NAME } from './session-store.js'
+import { TASKS_DIR_NAME } from './task-store.js'
 import type {
   DescriptionLintHint,
   RawWranglerConfig,
@@ -103,10 +104,12 @@ export function lintDescriptions(
 
 function formatReportTokenValue(reportPath: string): string {
   const normalized = reportPath.replace(/\\/g, '/')
-  const marker = `/${STATE_DIR_NAME}/${REPORTS_DIR_NAME}/`
-  const idx = normalized.lastIndexOf(marker)
-  if (idx >= 0) {
-    return normalized.slice(idx + 1)
+  for (const dirName of [REPORTS_DIR_NAME, TASKS_DIR_NAME]) {
+    const marker = `/${STATE_DIR_NAME}/${dirName}/`
+    const idx = normalized.lastIndexOf(marker)
+    if (idx >= 0) {
+      return normalized.slice(idx + 1)
+    }
   }
   return path.basename(reportPath)
 }
@@ -124,6 +127,11 @@ export function formatHeader(v: WrangleOutput): string {
     `truncated=${v.truncated}`,
     `durationMs=${v.durationMs}`,
   ]
+  if (v.taskId && v.taskStep !== undefined) {
+    tokens.push(`task=${v.taskId}#${v.taskStep}`)
+  } else if (v.taskId) {
+    tokens.push(`task=${v.taskId}`)
+  }
   const ver = v.verification
   if (ver) {
     if (ver.isolation === 'worktree') {

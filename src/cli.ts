@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { access } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -59,6 +59,18 @@ import {
 } from './job-store.js'
 import { probeToolBinary, testToolRoundtrip } from './probe.js'
 import { spawnCli } from './process.js'
+import { SERVER_VERSION } from './mcp.js'
+import { pruneReports } from './reports.js'
+import {
+  closeTask,
+  createTask,
+  exportTask,
+  getTask,
+  listTasks,
+  pruneTasks,
+  updateTask,
+  type TaskStatusFilter,
+} from './task-store.js'
 import {
   addRoleToConfig,
   composeRoleDescription,
@@ -66,7 +78,15 @@ import {
   removeRoleFromConfig,
   type RoleEditPatch,
 } from './roles.js'
-import type { Access, IsolationMode, JobRecord, RawWranglerConfig, ToolConfig, WrangleOutput } from './types.js'
+import type {
+  Access,
+  HandoffMode,
+  IsolationMode,
+  JobRecord,
+  RawWranglerConfig,
+  ToolConfig,
+  WrangleOutput,
+} from './types.js'
 import {
   runConfigWizard,
   shouldRunInteractiveWizard,
@@ -80,6 +100,7 @@ function printHelp(): void {
   console.log(`agent-wrangler CLI
 
 Usage:
+  agent-wrangler --version | -V
   agent-wrangler init [--root <dir>]... [--presets <list|all>] [--host <host>] [--write-policy <spec>] [--yes|-y] [--non-interactive] [--interactive|-i] [--config <path>]
   agent-wrangler init --project [--workdir <dir>] [--force]
   agent-wrangler configure [--root <dir>]... [--presets <list|all>] [--write-policy <spec>] [--config <path>]
@@ -88,16 +109,24 @@ Usage:
   agent-wrangler roles edit <name> [--tool <tool>] [--access <readonly|write>] [--slot <slot>] [--desc <text> | --use-for <text> [--avoid <text>] [--precondition <text>] [--output <text>]] [--config <path>]
   agent-wrangler roles remove <name> [--config <path>]
   agent-wrangler policy <tool|all> <full|safe> [--config <path>]
-  agent-wrangler check [--config <path>]
+  agent-wrangler check [--json] [--config <path>]
   agent-wrangler test <toolName> [--config <path>]
   agent-wrangler preview [--config <path>]
-  agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--isolation none|worktree] [--worktree <name>] [--base-ref <ref>] [--no-keep-worktree] [--async] [--config <path>]
-  agent-wrangler jobs list --workdir <dir> [--active|--terminal] [--config <path>]
-  agent-wrangler jobs show <jobId> --workdir <dir> [--config <path>]
+  agent-wrangler run --role <role> --workdir <dir> --prompt <text> [--no-resume] [--reset] [--isolation none|worktree] [--worktree <name>] [--base-ref <ref>] [--no-keep-worktree] [--task <taskId>] [--task-title <text>] [--from-step <n[,m...]>] [--context-file <path>]... [--handoff excerpt|pointer|none] [--async] [--config <path>]
+  agent-wrangler tasks create --workdir <dir> --title <text> [--id <taskId>] [--brief <text> | --brief-file <path>] [--json] [--config <path>]
+  agent-wrangler tasks list --workdir <dir> [--status open|blocked|completed|archived|all] [--json] [--config <path>]
+  agent-wrangler tasks show <taskId> --workdir <dir> [--timeline] [--step <n>] [--json] [--config <path>]
+  agent-wrangler tasks note <taskId> --workdir <dir> --text <text> [--status open|blocked] [--json] [--config <path>]
+  agent-wrangler tasks close <taskId> --workdir <dir> [--status completed|archived] [--text <text>] [--json] [--config <path>]
+  agent-wrangler tasks prune --workdir <dir> [--older-than <hours>] [--all-closed] [--json] [--config <path>]
+  agent-wrangler tasks export <taskId> --workdir <dir> --out <dir> [--json] [--config <path>]
+  agent-wrangler jobs list --workdir <dir> [--active|--terminal] [--json] [--config <path>]
+  agent-wrangler jobs show <jobId> --workdir <dir> [--json] [--config <path>]
   agent-wrangler jobs wait <jobId> --workdir <dir> [--timeout-ms <n>] [--config <path>]
   agent-wrangler jobs cancel <jobId> --workdir <dir> [--config <path>]
-  agent-wrangler jobs prune --workdir <dir> [--older-than <hours>] [--all-terminal] [--config <path>]
-  agent-wrangler worktree list --workdir <dir> [--config <path>]
+  agent-wrangler jobs prune --workdir <dir> [--older-than <hours>] [--all-terminal] [--include-reports] [--config <path>]
+  agent-wrangler reports prune --workdir <dir> [--older-than <hours>] [--all] [--json] [--config <path>]
+  agent-wrangler worktree list --workdir <dir> [--json] [--config <path>]
   agent-wrangler worktree diff <name> --workdir <dir> [--max-chars <n>] [--config <path>]
   agent-wrangler worktree cleanup <name> --workdir <dir> [--force] [--keep-branch] [--config <path>]
   agent-wrangler mcp-config [--format json|toml|opencode|cli|all] [--use-global-bin] [--scope user|project|local] [--config <path>]
@@ -113,7 +142,9 @@ Commands:
   test           Run isolated create + resume memory roundtrip test for one tool
   preview        Print the exact wrangle_agent description visible to the host agent
   run            Execute a single wrangle_agent call directly from the CLI (or start an async job with --async)
+  tasks          Manage file-backed Markdown task workspaces (.agent-wrangler/tasks/<taskId>/) for full-chain handoffs
   jobs           List, inspect, wait for, cancel, or prune daemonless async jobs under .agent-wrangler/jobs/
+  reports        Prune persisted Markdown worker reports under .agent-wrangler/reports/
   worktree       List, inspect diffs, or clean up managed git worktrees under .agent-wrangler/worktrees/
   mcp-config     Print ready-to-use MCP config snippets (JSON, Codex TOML, CLI commands) for any host/harness
   install-skill  Install the universal agent-wrangler SKILL.md into standard or host-specific skill directories
@@ -156,6 +187,18 @@ interface ParsedCliFlags {
   jobId?: string
   timeoutMs?: string
   olderThan?: string
+  taskId?: string
+  taskTitle?: string
+  fromSteps: string[]
+  contextFiles: string[]
+  handoff?: string
+  title?: string
+  brief?: string
+  briefFile?: string
+  text?: string
+  status?: string
+  step?: string
+  outDir?: string
   yes: boolean
   nonInteractive: boolean
   interactive: boolean
@@ -165,6 +208,10 @@ interface ParsedCliFlags {
   activeOnly: boolean
   terminalOnly: boolean
   allTerminal: boolean
+  allClosed: boolean
+  timeline: boolean
+  all: boolean
+  includeReports: boolean
   noResume: boolean
   reset: boolean
   noKeepWorktree: boolean
@@ -182,6 +229,8 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   const positional: string[] = []
   const roots: string[] = []
   const presets: string[] = []
+  const fromSteps: string[] = []
+  const contextFiles: string[] = []
   const unknownFlags: string[] = []
   const missingValueFlags: string[] = []
   let configPath: string | undefined
@@ -209,6 +258,16 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   let jobId: string | undefined
   let timeoutMs: string | undefined
   let olderThan: string | undefined
+  let taskId: string | undefined
+  let taskTitle: string | undefined
+  let handoff: string | undefined
+  let title: string | undefined
+  let brief: string | undefined
+  let briefFile: string | undefined
+  let text: string | undefined
+  let status: string | undefined
+  let step: string | undefined
+  let outDir: string | undefined
   let yes = false
   let nonInteractive = false
   let interactive = false
@@ -218,6 +277,10 @@ function parseFlags(argv: string[]): ParsedCliFlags {
   let activeOnly = false
   let terminalOnly = false
   let allTerminal = false
+  let allClosed = false
+  let timeline = false
+  let all = false
+  let includeReports = false
   let noResume = false
   let reset = false
   let noKeepWorktree = false
@@ -313,6 +376,36 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       timeoutMs = consumeValue(arg)
     } else if (arg === '--older-than') {
       olderThan = consumeValue(arg)
+    } else if (arg === '--task' || arg === '--id') {
+      taskId = consumeValue(arg)
+    } else if (arg === '--task-title') {
+      taskTitle = consumeValue(arg)
+    } else if (arg === '--from-step') {
+      const val = consumeValue(arg)
+      if (val !== undefined) {
+        for (const item of val.split(',').map((s) => s.trim()).filter(Boolean)) {
+          fromSteps.push(item)
+        }
+      }
+    } else if (arg === '--context-file') {
+      const val = consumeValue(arg)
+      if (val !== undefined) contextFiles.push(val)
+    } else if (arg === '--handoff') {
+      handoff = consumeValue(arg)
+    } else if (arg === '--title') {
+      title = consumeValue(arg)
+    } else if (arg === '--brief') {
+      brief = consumeValue(arg)
+    } else if (arg === '--brief-file') {
+      briefFile = consumeValue(arg)
+    } else if (arg === '--text') {
+      text = consumeValue(arg)
+    } else if (arg === '--status') {
+      status = consumeValue(arg)
+    } else if (arg === '--step') {
+      step = consumeValue(arg)
+    } else if (arg === '--out') {
+      outDir = consumeValue(arg)
     } else if (arg === '--yes' || arg === '-y') {
       yes = true
     } else if (arg === '--non-interactive') {
@@ -331,6 +424,14 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       terminalOnly = true
     } else if (arg === '--all-terminal') {
       allTerminal = true
+    } else if (arg === '--all-closed') {
+      allClosed = true
+    } else if (arg === '--timeline') {
+      timeline = true
+    } else if (arg === '--all') {
+      all = true
+    } else if (arg === '--include-reports') {
+      includeReports = true
     } else if (arg === '--no-resume') {
       noResume = true
     } else if (arg === '--reset') {
@@ -349,12 +450,14 @@ function parseFlags(argv: string[]): ParsedCliFlags {
       printOnly = true
     } else if (arg === '--use-global-bin') {
       useGlobalBin = true
-    } else if (arg === '-h' || arg === '--help') {
+    } else if (arg === '-V' || arg === '--version') {
       return {
-        command: 'help',
+        command: 'version',
         positional: [],
         roots: [],
         presets: [],
+        fromSteps: [],
+        contextFiles: [],
         yes: false,
         nonInteractive: false,
         interactive: false,
@@ -364,6 +467,43 @@ function parseFlags(argv: string[]): ParsedCliFlags {
         activeOnly: false,
         terminalOnly: false,
         allTerminal: false,
+        allClosed: false,
+        timeline: false,
+        all: false,
+        includeReports: false,
+        noResume: false,
+        reset: false,
+        noKeepWorktree: false,
+        force: false,
+        project: false,
+        keepBranch: false,
+        noSkill: false,
+        printOnly: false,
+        useGlobalBin: false,
+        unknownFlags: [],
+        missingValueFlags: [],
+      }
+    } else if (arg === '-h' || arg === '--help') {
+      return {
+        command: 'help',
+        positional: [],
+        roots: [],
+        presets: [],
+        fromSteps: [],
+        contextFiles: [],
+        yes: false,
+        nonInteractive: false,
+        interactive: false,
+        reconfigure: false,
+        json: false,
+        asyncRun: false,
+        activeOnly: false,
+        terminalOnly: false,
+        allTerminal: false,
+        allClosed: false,
+        timeline: false,
+        all: false,
+        includeReports: false,
         noResume: false,
         reset: false,
         noKeepWorktree: false,
@@ -414,6 +554,18 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     jobId,
     timeoutMs,
     olderThan,
+    taskId,
+    taskTitle,
+    fromSteps,
+    contextFiles,
+    handoff,
+    title,
+    brief,
+    briefFile,
+    text,
+    status,
+    step,
+    outDir,
     yes,
     nonInteractive,
     interactive,
@@ -423,6 +575,10 @@ function parseFlags(argv: string[]): ParsedCliFlags {
     activeOnly,
     terminalOnly,
     allTerminal,
+    allClosed,
+    timeline,
+    all,
+    includeReports,
     noResume,
     reset,
     noKeepWorktree,
@@ -622,6 +778,9 @@ async function cmdInit(opts: {
 
   if (presetRes.source === 'detected') {
     console.log(`Auto-detected installed CLI preset(s): ${presetRes.presetNames.join(', ')}`)
+    console.log(
+      'Note: PATH auto-detection checks binary presence only (not account login/API keys). Prune unused CLIs anytime via "agent-wrangler configure", "agent-wrangler roles remove <name>", or "--presets <list>".',
+    )
   } else if (presetRes.source === 'fallback') {
     console.log(
       `No built-in CLIs detected on PATH; falling back to default presets: ${presetRes.presetNames.join(', ')}`,
@@ -976,9 +1135,31 @@ async function cmdPolicy(
   return 0
 }
 
-async function cmdCheck(configPath?: string): Promise<number> {
+async function cmdCheck(opts: { configPath?: string; json?: boolean }): Promise<number> {
   try {
-    const loaded = await loadConfig(configPath)
+    const loaded = await loadConfig(opts.configPath)
+    if (opts.json) {
+      const toolResults = await Promise.all(
+        loaded.config.tools.map(async (tool) => {
+          const probe = await probeToolBinary(tool)
+          return { name: tool.name, ...probe }
+        }),
+      )
+      const allProbesOk = toolResults.every((r) => r.ok)
+      console.log(
+        JSON.stringify(
+          {
+            ok: allProbesOk,
+            configPath: loaded.configPath,
+            warnings: loaded.warnings,
+            tools: toolResults,
+          },
+          null,
+          2,
+        ),
+      )
+      return allProbesOk ? 0 : 1
+    }
     console.log(`Config OK: ${loaded.configPath}`)
     for (const w of loaded.warnings) {
       console.warn(`Warning: ${w}`)
@@ -996,6 +1177,22 @@ async function cmdCheck(configPath?: string): Promise<number> {
     }
     return allProbesOk ? 0 : 1
   } catch (err) {
+    if (opts.json) {
+      const resolvedPath =
+        err instanceof ConfigNotFoundError
+          ? err.configPath
+          : await resolveConfigPath(opts.configPath)
+      const payload: Record<string, unknown> = {
+        ok: false,
+        configPath: resolvedPath,
+        warnings: [],
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+        ...(err instanceof ConfigValidationError ? { issues: err.issues } : {}),
+      }
+      console.log(JSON.stringify(payload, null, 2))
+      return 1
+    }
     if (err instanceof ConfigNotFoundError) {
       console.error(`Config not found at ${err.configPath}. Run "agent-wrangler init" first.`)
       return 1
@@ -1061,6 +1258,26 @@ async function cmdRun(opts: ParsedCliFlags): Promise<number> {
     }
     isolation = opts.isolation
   }
+  let handoffMode: HandoffMode | undefined
+  if (opts.handoff !== undefined) {
+    if (opts.handoff !== 'excerpt' && opts.handoff !== 'pointer' && opts.handoff !== 'none') {
+      console.error(`Invalid --handoff "${opts.handoff}". Expected "excerpt", "pointer", or "none".`)
+      return 1
+    }
+    handoffMode = opts.handoff
+  }
+  let parsedFromSteps: number[] | undefined
+  if (opts.fromSteps.length > 0) {
+    parsedFromSteps = []
+    for (const rawStep of opts.fromSteps) {
+      const n = Number(rawStep)
+      if (!Number.isInteger(n) || n < 1) {
+        console.error(`Invalid --from-step "${rawStep}". Expected a positive integer.`)
+        return 1
+      }
+      parsedFromSteps.push(n)
+    }
+  }
   const loaded = await loadConfig(opts.configPath)
 
   if (opts.asyncRun) {
@@ -1076,11 +1293,19 @@ async function cmdRun(opts: ParsedCliFlags): Promise<number> {
         worktreeName: opts.worktree,
         baseRef: opts.baseRef,
         keepWorktree: opts.noKeepWorktree ? false : undefined,
+        taskId: opts.taskId,
+        taskTitle: opts.taskTitle,
+        fromSteps: parsedFromSteps,
+        contextFiles: opts.contextFiles.length > 0 ? opts.contextFiles : undefined,
+        handoffMode,
       },
       { configPath: loaded.configPath },
     )
     console.log(`jobId=${started.jobId}`)
     console.log(`status=${started.status}`)
+    if (started.job.taskId) {
+      console.log(`taskId=${started.job.taskId}`)
+    }
     if (started.worktreeName) {
       console.log(`worktree=${started.worktreeName}`)
     }
@@ -1101,8 +1326,246 @@ async function cmdRun(opts: ParsedCliFlags): Promise<number> {
     worktreeName: opts.worktree,
     baseRef: opts.baseRef,
     keepWorktree: opts.noKeepWorktree ? false : undefined,
+    taskId: opts.taskId,
+    taskTitle: opts.taskTitle,
+    fromSteps: parsedFromSteps,
+    contextFiles: opts.contextFiles.length > 0 ? opts.contextFiles : undefined,
+    handoffMode,
   })
   console.log(`${formatHeader(res)}\n\n${res.output}`)
+  return 0
+}
+
+async function cmdTasks(opts: ParsedCliFlags): Promise<number> {
+  const action = opts.positional[0]
+  const idPositional = opts.positional[1]
+  if (
+    !action ||
+    !['create', 'list', 'show', 'note', 'close', 'prune', 'export'].includes(action) ||
+    !opts.workdir
+  ) {
+    console.error(
+      'Usage:\n' +
+        '  agent-wrangler tasks create --workdir <dir> --title <text> [--id <taskId>] [--brief <text> | --brief-file <path>] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks list --workdir <dir> [--status open|blocked|completed|archived|all] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks show <taskId> --workdir <dir> [--timeline] [--step <n>] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks note <taskId> --workdir <dir> --text <text> [--status open|blocked] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks close <taskId> --workdir <dir> [--status completed|archived] [--text <text>] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks prune --workdir <dir> [--older-than <hours>] [--all-closed] [--json] [--config <path>]\n' +
+        '  agent-wrangler tasks export <taskId> --workdir <dir> --out <dir> [--json] [--config <path>]',
+    )
+    return 1
+  }
+
+  const loaded = await loadConfig(opts.configPath)
+  const allowedRoots = loaded.config.security.canonicalAllowedRoots
+
+  if (action === 'create') {
+    if (!opts.title) {
+      console.error('Missing required --title <text> for "tasks create".')
+      return 1
+    }
+    if (opts.brief !== undefined && opts.briefFile !== undefined) {
+      console.error('Provide either --brief <text> or --brief-file <path>, not both.')
+      return 1
+    }
+    let briefText = opts.brief
+    if (opts.briefFile) {
+      briefText = await readFile(path.resolve(opts.briefFile), 'utf8')
+    }
+    const created = await createTask({
+      workdir: opts.workdir,
+      allowedRoots,
+      title: opts.title,
+      taskId: opts.taskId,
+      brief: briefText,
+    })
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            task: created.task,
+            taskDir: created.paths.taskDir,
+            briefPath: created.paths.briefPath,
+            handoffPath: created.paths.handoffPath,
+            timelinePath: created.paths.timelinePath,
+          },
+          null,
+          2,
+        ),
+      )
+      return 0
+    }
+    console.log(`Created task "${created.task.taskId}" (${created.task.title})`)
+    console.log(`  Brief:    ${created.paths.briefPath}`)
+    console.log(`  Handoff:  ${created.paths.handoffPath}`)
+    console.log(`  Timeline: ${created.paths.timelinePath}`)
+    return 0
+  }
+
+  if (action === 'list') {
+    const rawStatus = (opts.status ?? 'all').trim().toLowerCase()
+    if (!['all', 'open', 'blocked', 'completed', 'archived'].includes(rawStatus)) {
+      console.error(`Invalid --status "${opts.status}". Expected open, blocked, completed, archived, or all.`)
+      return 1
+    }
+    const listed = await listTasks(opts.workdir, allowedRoots, {
+      statusFilter: rawStatus as TaskStatusFilter,
+    })
+    if (opts.json) {
+      console.log(JSON.stringify(listed, null, 2))
+      return 0
+    }
+    if (listed.tasks.length === 0) {
+      console.log('No tasks found.')
+      return 0
+    }
+    for (const t of listed.tasks) {
+      const latest = t.latestStep !== undefined ? `  latest=#${t.latestStep}(${t.latestRole}/${t.latestStatus})` : ''
+      console.log(`${t.taskId}  status=${t.status}  steps=${t.stepCount}${latest}  title="${t.title}"`)
+    }
+    return 0
+  }
+
+  if (action === 'prune') {
+    let olderThanHours = loaded.config.defaults.taskRetentionHours
+    if (opts.olderThan !== undefined) {
+      const parsedHours = Number(opts.olderThan)
+      if (!Number.isFinite(parsedHours) || parsedHours < 0) {
+        console.error(`Invalid --older-than "${opts.olderThan}". Expected a non-negative number of hours.`)
+        return 1
+      }
+      olderThanHours = parsedHours
+    }
+    const res = await pruneTasks(opts.workdir, allowedRoots, {
+      olderThanHours,
+      allClosed: opts.allClosed,
+    })
+    if (opts.json) {
+      console.log(JSON.stringify({ workdir: opts.workdir, ...res }, null, 2))
+      return 0
+    }
+    console.log(
+      `Pruned ${res.pruned.length} task(s) (kept=${res.kept}, skippedOpen=${res.skippedOpen}).`,
+    )
+    return 0
+  }
+
+  const targetTaskId = idPositional ?? opts.taskId
+  if (!targetTaskId) {
+    console.error(`Missing <taskId> for "tasks ${action}".`)
+    return 1
+  }
+
+  if (action === 'show') {
+    let stepNum: number | undefined
+    if (opts.step !== undefined) {
+      const parsed = Number(opts.step)
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        console.error(`Invalid --step "${opts.step}". Expected a positive integer.`)
+        return 1
+      }
+      stepNum = parsed
+    }
+    const found = await getTask(opts.workdir, allowedRoots, targetTaskId, {
+      includeBrief: true,
+      includeHandoff: true,
+      includeTimeline: true,
+      step: stepNum,
+    })
+    if (!found) {
+      console.error(`Task "${targetTaskId}" not found.`)
+      return 1
+    }
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            task: found.task,
+            taskDir: found.paths.taskDir,
+            briefPath: found.paths.briefPath,
+            handoffPath: found.paths.handoffPath,
+            timelinePath: found.paths.timelinePath,
+            ...(found.stepPath ? { stepPath: found.stepPath, stepContent: found.stepContent } : {}),
+            ...(opts.timeline ? { timeline: found.timeline } : { handoff: found.handoff }),
+          },
+          null,
+          2,
+        ),
+      )
+      return 0
+    }
+    if (stepNum !== undefined && found.stepContent !== undefined) {
+      console.log(found.stepContent)
+      return 0
+    }
+    if (opts.timeline && found.timeline !== undefined) {
+      console.log(found.timeline)
+      return 0
+    }
+    console.log(found.handoff ?? '')
+    return 0
+  }
+
+  if (action === 'note') {
+    if (!opts.text && !opts.status) {
+      console.error('Provide --text <text> and/or --status <open|blocked> for "tasks note".')
+      return 1
+    }
+    let nextStatus: 'open' | 'blocked' | undefined
+    if (opts.status !== undefined) {
+      const lowered = opts.status.trim().toLowerCase()
+      if (lowered !== 'open' && lowered !== 'blocked') {
+        console.error(`Invalid --status "${opts.status}". Expected "open" or "blocked".`)
+        return 1
+      }
+      nextStatus = lowered
+    }
+    const updated = await updateTask(opts.workdir, allowedRoots, targetTaskId, {
+      note: opts.text,
+      status: nextStatus,
+    })
+    if (opts.json) {
+      console.log(JSON.stringify({ task: updated.task, handoffPath: updated.paths.handoffPath }, null, 2))
+      return 0
+    }
+    console.log(`Updated task "${updated.task.taskId}" (status=${updated.task.status}, notes=${updated.task.notes.length}).`)
+    return 0
+  }
+
+  if (action === 'close') {
+    let closeStatus: 'completed' | 'archived' = 'completed'
+    if (opts.status !== undefined) {
+      const lowered = opts.status.trim().toLowerCase()
+      if (lowered !== 'completed' && lowered !== 'archived') {
+        console.error(`Invalid --status "${opts.status}". Expected "completed" or "archived".`)
+        return 1
+      }
+      closeStatus = lowered
+    }
+    const closed = await closeTask(opts.workdir, allowedRoots, targetTaskId, {
+      status: closeStatus,
+      note: opts.text,
+    })
+    if (opts.json) {
+      console.log(JSON.stringify({ task: closed.task, timelinePath: closed.paths.timelinePath }, null, 2))
+      return 0
+    }
+    console.log(`Closed task "${closed.task.taskId}" with status="${closed.task.status}".`)
+    return 0
+  }
+
+  // export
+  if (!opts.outDir) {
+    console.error('Missing required --out <dir> for "tasks export".')
+    return 1
+  }
+  const exported = await exportTask(opts.workdir, allowedRoots, targetTaskId, opts.outDir)
+  if (opts.json) {
+    console.log(JSON.stringify(exported, null, 2))
+    return 0
+  }
+  console.log(`Exported ${exported.exportedFiles.length} file(s) from task "${exported.taskId}" to ${exported.outDir}`)
   return 0
 }
 
@@ -1158,6 +1621,21 @@ async function cmdJobs(opts: ParsedCliFlags): Promise<number> {
       statusFilter,
       reconcile: true,
     })
+    const metrics = summarizeJobMetrics(jobs)
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            workdir: canonicalWorkdir,
+            jobs,
+            metrics,
+          },
+          null,
+          2,
+        ),
+      )
+      return 0
+    }
     if (jobs.length === 0) {
       console.log('No jobs found.')
       return 0
@@ -1170,7 +1648,6 @@ async function cmdJobs(opts: ParsedCliFlags): Promise<number> {
         `${job.jobId}  status=${job.status}  role=${job.role}  tool=${job.tool}  slot=${job.sessionSlot}${wt}${chg}${dur}`,
       )
     }
-    const metrics = summarizeJobMetrics(jobs)
     const medianStr = metrics.medianDurationMs !== null ? `${metrics.medianDurationMs}` : 'n/a'
     console.log(
       `Summary: total=${metrics.total} active=${metrics.active} succeeded=${metrics.succeeded} failed=${metrics.failed} timedOut=${metrics.timedOut} cancelled=${metrics.cancelled} medianDurationMs=${medianStr} totalDurationMs=${metrics.totalDurationMs}`,
@@ -1191,9 +1668,15 @@ async function cmdJobs(opts: ParsedCliFlags): Promise<number> {
     const res = await pruneJobs(canonicalWorkdir, allowedRoots, {
       olderThanHours,
       allTerminal: opts.allTerminal,
+      includeReports: opts.includeReports,
     })
+    if (opts.json) {
+      console.log(JSON.stringify({ workdir: canonicalWorkdir, ...res }, null, 2))
+      return 0
+    }
+    const reportNote = opts.includeReports ? `, prunedReports=${res.prunedReports.length}` : ''
     console.log(
-      `Pruned ${res.pruned.length} job(s) (kept=${res.kept}, skippedActive=${res.skippedActive}).`,
+      `Pruned ${res.pruned.length} job(s) (kept=${res.kept}, skippedActive=${res.skippedActive}${reportNote}).`,
     )
     return 0
   }
@@ -1250,7 +1733,46 @@ async function cmdJobs(opts: ParsedCliFlags): Promise<number> {
   }
   console.error(`Job "${job.jobId}" ended with status=${job.status}: ${job.error ?? '(no error message)'}`)
   console.error(`Log: ${job.logPath}`)
+  if (job.reportPath) {
+    console.error(`Report: ${job.reportPath}`)
+  }
   return 1
+}
+
+async function cmdReports(opts: ParsedCliFlags): Promise<number> {
+  const action = opts.positional[0]
+  if (action !== 'prune' || !opts.workdir) {
+    console.error(
+      'Usage:\n' +
+        '  agent-wrangler reports prune --workdir <dir> [--older-than <hours>] [--all] [--json] [--config <path>]',
+    )
+    return 1
+  }
+
+  const loaded = await loadConfig(opts.configPath)
+  const allowedRoots = loaded.config.security.canonicalAllowedRoots
+  const canonicalWorkdir = await resolveWorkdir(opts.workdir, allowedRoots)
+
+  let olderThanHours = loaded.config.defaults.reportRetentionHours
+  if (opts.olderThan !== undefined) {
+    const parsedHours = Number(opts.olderThan)
+    if (!Number.isFinite(parsedHours) || parsedHours < 0) {
+      console.error(`Invalid --older-than "${opts.olderThan}". Expected a non-negative number of hours.`)
+      return 1
+    }
+    olderThanHours = parsedHours
+  }
+
+  const res = await pruneReports(canonicalWorkdir, allowedRoots, {
+    olderThanHours,
+    all: opts.all,
+  })
+  if (opts.json) {
+    console.log(JSON.stringify({ workdir: canonicalWorkdir, ...res }, null, 2))
+    return 0
+  }
+  console.log(`Pruned ${res.pruned.length} report(s) (kept=${res.kept}).`)
+  return 0
 }
 
 async function cmdJobRunnerInternal(opts: ParsedCliFlags): Promise<number> {
@@ -1286,7 +1808,21 @@ async function cmdWorktree(opts: ParsedCliFlags): Promise<number> {
   const allowedRoots = loaded.config.security.canonicalAllowedRoots
 
   if (action === 'list') {
-    const items = await listWorktrees(opts.workdir, allowedRoots)
+    const canonicalWorkdir = await resolveWorkdir(opts.workdir, allowedRoots)
+    const items = await listWorktrees(canonicalWorkdir, allowedRoots)
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            workdir: canonicalWorkdir,
+            worktrees: items,
+          },
+          null,
+          2,
+        ),
+      )
+      return 0
+    }
     if (items.length === 0) {
       console.log('No managed worktrees found.')
       return 0
@@ -1775,7 +2311,7 @@ async function cmdSetup(rawHost: string | undefined, opts: ParsedCliFlags): Prom
 
 async function main(): Promise<void> {
   const parsed = parseFlags(process.argv.slice(2))
-  if (parsed.command !== 'help') {
+  if (parsed.command !== 'help' && parsed.command !== 'version') {
     if (parsed.missingValueFlags.length > 0) {
       console.error(`Missing value for option(s): ${parsed.missingValueFlags.join(', ')}`)
       process.exitCode = 1
@@ -1788,6 +2324,9 @@ async function main(): Promise<void> {
     }
   }
   switch (parsed.command) {
+    case 'version':
+      console.log(SERVER_VERSION)
+      return
     case undefined:
     case 'help':
       printHelp()
@@ -1805,7 +2344,7 @@ async function main(): Promise<void> {
       process.exitCode = await cmdPolicy(parsed.positional[0], parsed.positional[1], parsed.configPath)
       return
     case 'check':
-      process.exitCode = await cmdCheck(parsed.configPath)
+      process.exitCode = await cmdCheck({ configPath: parsed.configPath, json: parsed.json })
       return
     case 'test':
       process.exitCode = await cmdTest(parsed.positional[0], parsed.configPath)
@@ -1816,8 +2355,14 @@ async function main(): Promise<void> {
     case 'run':
       process.exitCode = await cmdRun(parsed)
       return
+    case 'tasks':
+      process.exitCode = await cmdTasks(parsed)
+      return
     case 'jobs':
       process.exitCode = await cmdJobs(parsed)
+      return
+    case 'reports':
+      process.exitCode = await cmdReports(parsed)
       return
     case '__job-runner': {
       const code = await cmdJobRunnerInternal(parsed)
